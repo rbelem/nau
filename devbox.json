@@ -46,7 +46,9 @@
       "stylua": "stylua --check pkgs/ test-fixtures/",
       "shellcheck": "bash scripts/shellcheck-all.sh",
       "check": "NAU_SYSTEMD=off cargo test --workspace && cargo clippy --workspace --all-targets -- -D warnings && cargo fmt --all --check",
-      "hooks": "git config core.hooksPath scripts/hooks"
+      "hooks": "git config core.hooksPath scripts/hooks",
+      "test:blood": "unset LD_LIBRARY_PATH; export BLOOD_NO_VERDICT_CACHE=1; LLD_BIN=\"\"; for d in /nix/store/*-lld-*/bin; do if [ -x \"$d/ld.lld\" ]; then LLD_BIN=\"$d\"; break; fi; done; if [ -z \"$LLD_BIN\" ]; then LLD_BIN=/nix/store/7sqyvzclcjwy7jrflx4v62pbqchb08i0-lld-21.1.8/bin; fi; export PATH=\"$LLD_BIN:$HOME/.blood/bin:$PATH\"; BLOOD_CC=$(command -v clang) || true; if [ -z \"$BLOOD_CC\" ]; then for f in /nix/store/*-clang-wrapper*/bin/clang; do if [ -x \"$f\" ]; then BLOOD_CC=\"$f\"; break; fi; done; fi; if [ -z \"$BLOOD_CC\" ]; then BLOOD_CC=/nix/store/2lpivvfc9izw43sgwivn6kxjail5c560-clang-wrapper-21.1.8/bin/clang; fi; export BLOOD_CC; cd blood && blood test",
+      "check:blood": "unset LD_LIBRARY_PATH; export BLOOD_NO_VERDICT_CACHE=1; LLD_BIN=\"\"; for d in /nix/store/*-lld-*/bin; do if [ -x \"$d/ld.lld\" ]; then LLD_BIN=\"$d\"; break; fi; done; if [ -z \"$LLD_BIN\" ]; then LLD_BIN=/nix/store/7sqyvzclcjwy7jrflx4v62pbqchb08i0-lld-21.1.8/bin; fi; export PATH=\"$LLD_BIN:$HOME/.blood/bin:$PATH\"; BLOOD_CC=$(command -v clang) || true; if [ -z \"$BLOOD_CC\" ]; then for f in /nix/store/*-clang-wrapper*/bin/clang; do if [ -x \"$f\" ]; then BLOOD_CC=\"$f\"; break; fi; done; fi; if [ -z \"$BLOOD_CC\" ]; then BLOOD_CC=/nix/store/2lpivvfc9izw43sgwivn6kxjail5c560-clang-wrapper-21.1.8/bin/clang; fi; export BLOOD_CC; cd blood && blood test && blood check"
     }
   }
 }

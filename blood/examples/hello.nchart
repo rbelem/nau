@@ -1,0 +1,15 @@
+// Migrated hello snap (.nchart DSL; see blood/README.md).
+// Conceptually migrated from pkgs/h/hello.lua — the Lua chart itself
+// is broken by design in this wave and is NOT loaded by the Blood CLI.
+snap {
+  name = "hello"
+  version = "2.10"
+  summary = "Hello, world!"
+  source = "https://ftp.gnu.org/gnu/hello/hello-2.10.tar.gz"
+  build_packages = ["make"]
+  apps = {
+    hello = {
+      command = "bin/hello"
+    }
+  }
+}

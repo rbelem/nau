@@ -1,0 +1,341 @@
+namespace nau
+
+// System readiness checks for `nau doctor` (Blood port of src/doctor.rs).
+// Floor tools, pod sandbox tools, and the full image-verb surface are
+// probed by running `<tool> --version`; the first output line is the detail.
+// The squashfs round-trip probe is a separate entry point: callers append
+// squashfs_probe() to whichever tool list they render.
+
+pub struct ToolCheck {
+    pub name: str,
+    pub path: str,
+    pub ok: bool,
+    pub detail: str,
+    pub fix: str,
+}
+
+// Find `name` in the first directory of `dirs` where `exists` holds.
+// Pure: the caller supplies the existence test. Returns "" when absent.
+pub fn find_in_path(name: str, dirs: Vec<str>, exists: |str| -> bool) -> str {
+    for d in dirs {
+        let cand = if d.is_empty() { name.clone() } else { "${d}/${name}" }
+        if exists(cand) { return cand }
+    }
+    ""
+}
+
+priv fn first_line(text: str) -> str {
+    let ls = text.lines()
+    if ls.len() == 0 { return "" }
+    ls[0].clone()
+}
+
+priv fn first_line_or(a: str, b: str) -> str {
+    let fa = first_line(a)
+    if fa.is_empty() { first_line(b) } else { fa }
+}
+
+priv fn path_dirs() -> Vec<str> needs { std.sys.Env } {
+    let raw = std.sys.Env.var("PATH") ?? ""
+    if raw.is_empty() { return [] }
+    raw.split(":")
+}
+
+// Run `program --version`. Some(text) when the program spawns at all
+// (zero or non-zero exit; text prefers stdout, falls back to stderr),
+// None when the spawn itself fails (not found, not executable).
+priv struct VersionRun {
+    pub text: str,
+    pub zero: bool,
+}
+
+// Run `program --version`. Some(VersionRun) when the program spawns at
+// all (text prefers stdout, falls back to stderr; zero records a clean
+// exit), None when the spawn itself fails (not found, not executable).
+priv fn try_version(program: str) -> Option<VersionRun> needs { std.sys.Process } {
+    let cmd = std.sys.Command { program: program.clone(), args: ["--version"], cwd: "", stdout: std.sys.Stream.Capture, stderr: std.sys.Stream.Capture, timeout_ns: 0 }
+    try { let o = std.sys.Process.run(cmd)?; .Some(VersionRun { text: if o.stdout.is_empty() { o.stderr.clone() } else { o.stdout.clone() }, zero: true }) } catch { std.sys.IoError { .. } => .None, std.sys.Nonzero { output } => .Some(VersionRun { text: if output.stdout.is_empty() { output.stderr.clone() } else { output.stdout.clone() }, zero: false }) }
+}
+
+// Probe by running `<cand> --version` once per PATH candidate. A clean
+// (zero-exit) candidate wins wherever it sits on PATH; a candidate that
+// only spawns and exits non-zero is kept as a fallback (the tool is
+// present, matching Rust's resolve-then-discover-version semantics) in
+// case no candidate exits clean. No candidate spawns -> not found, with
+// the Rust fix text.
+priv fn probe_tool(name: str, fix: str) -> ToolCheck needs { std.sys.Process, std.sys.Env } {
+    let dirs = path_dirs()
+    let fallback: Option<ToolCheck> = .None
+    for d in dirs {
+        let cand = if d.is_empty() { name.clone() } else { "${d}/${name}" }
+        let version = try_version(cand)
+        if version.is_some() {
+            let v = version ?? VersionRun { text: "", zero: false }
+            let check = ToolCheck { name: name.clone(), path: cand, ok: true, detail: first_line(v.text), fix: fix.clone() }
+            if v.zero { return check }
+            if fallback.is_none() { fallback = .Some(check) }
+        }
+    }
+    if fallback.is_some() { return fallback ?? ToolCheck { name: name.clone(), path: "", ok: false, detail: "not found", fix: fix.clone() } }
+    ToolCheck { name: name.clone(), path: "", ok: false, detail: "not found", fix: fix.clone() }
+}
+
+// Check the UKI sd-stub at the Rust EFI_STUB_CANDIDATES locations
+// (src/doctor.rs check_efi_stub) via Fs.exists: found -> ok at the
+// candidate path, absent -> not found with the Rust fix text. This is
+// probed for real, never reported skipped.
+priv fn stub_check() -> ToolCheck needs { std.sys.Fs } {
+    let candidates = ["/usr/lib/systemd/boot/efi/linuxx64.efi.stub", "/usr/local/lib/systemd/boot/efi/linuxx64.efi.stub", "/run/current-system/sw/lib/systemd/boot/efi/linuxx64.efi.stub"]
+    for cand in candidates {
+        let present = try { std.sys.Fs.exists(cand)? } catch { std.sys.IoError { .. } => false }
+        if present { return ToolCheck { name: "linuxx64.efi.stub", path: cand.clone(), ok: true, detail: "found at ${cand}", fix: "" } }
+    }
+    ToolCheck { name: "linuxx64.efi.stub", path: "", ok: false, detail: "not found", fix: "the UKI sd-stub was not found in any of: /usr/lib/systemd/boot/efi/linuxx64.efi.stub, /usr/local/lib/systemd/boot/efi/linuxx64.efi.stub, /run/current-system/sw/lib/systemd/boot/efi/linuxx64.efi.stub — install systemd's boot stub (ships with systemd >= 254)" }
+}
+
+priv fn skip_check(name: str, fix: str) -> ToolCheck {
+    ToolCheck { name: name.clone(), path: "", ok: false, detail: "skipped: not probed by Blood doctor v1", fix: fix.clone() }
+}
+
+// The pod-surface floor tools (Rust POD_TOOL_FIXES, the distro fallback).
+pub fn floor_tools() -> Vec<ToolCheck> needs { std.sys.Process, std.sys.Env } {
+    let out = []
+    out.push(probe_tool("mksquashfs", "install squashfs-tools (e.g. apt install squashfs-tools)"))
+    out.push(probe_tool("unsquashfs", "install squashfs-tools (e.g. apt install squashfs-tools)"))
+    out.push(probe_tool("bwrap", "install bubblewrap (e.g. apt install bubblewrap)"))
+    out.push(probe_tool("tar", "install tar (e.g. apt install tar)"))
+    out.push(probe_tool("curl", "install curl (e.g. apt install curl)"))
+    out
+}
+
+// Pod scope: the floor tools plus the sandbox build toolchain
+// (Rust POD_SANDBOX_TOOLS: sh, make, cc, c++).
+pub fn pod_tools() -> Vec<ToolCheck> needs { std.sys.Process, std.sys.Env } {
+    let out = floor_tools()
+    out.push(probe_tool("sh", "the sandbox runs every build via sh — /bin or /usr/bin must provide it"))
+    out.push(probe_tool("make", "install make system-wide so it is on the login PATH (e.g. NixOS systemPackages, apt install make)"))
+    out.push(probe_tool("cc", "sideload the gcc payload (`nau pod add --ack-unsigned --snap gcc_14.2.0.snap` — carries cc and c++), or install gcc system-wide (e.g. NixOS systemPackages, apt install gcc)"))
+    out.push(probe_tool("c++", "sideload the gcc payload (`nau pod add --ack-unsigned --snap gcc_14.2.0.snap` — carries cc and c++), or install g++ (e.g. apt install g++, dnf install gcc-c++)"))
+    out
+}
+
+// Full scope: pod tools plus the image-verb surface (ukify and
+// veritysetup probed via Process, the sd-stub probed via Fs; the
+// systemd-sysupdate prerequisites stay a named skip entry in Blood
+// doctor v1, never a fake ok).
+pub fn full_tools() -> Vec<ToolCheck> needs { std.sys.Process, std.sys.Env, std.sys.Fs } {
+    let out = pod_tools()
+    out.push(probe_tool("ukify", "kernel disk images need ukify to build the UKI (systemd >= 254) — e.g. apt install systemd-ukify, or install systemd system-wide (NixOS systemPackages)"))
+    out.push(stub_check())
+    out.push(probe_tool("veritysetup", "kernel disk images need veritysetup for dm-verity (cryptsetup >= 2.4) — e.g. apt install cryptsetup, or install cryptsetup system-wide (NixOS systemPackages)"))
+    out.push(skip_check("systemd-sysupdate", "the emitted systemd-sysupdate.timer/service pair needs the systemd-sysupdate binary — install systemd >= 257"))
+    out
+}
+
+priv fn is_skipped(c: ToolCheck) -> bool {
+    c.detail.starts_with("skipped:")
+}
+
+priv fn status_of(c: ToolCheck) -> str {
+    if is_skipped(c) { "skip" } else if c.ok { "ok" } else { "fail" }
+}
+
+// One line per check plus a summary line. Skipped entries (detail prefix
+// "skipped:") count as skipped, never as failed.
+pub fn render_text(checks: Vec<ToolCheck>) -> str {
+    let out = ""
+    let ok_n: u64 = 0
+    let fail_n: u64 = 0
+    let skip_n: u64 = 0
+    for c in checks {
+        if is_skipped(c) { skip_n += 1 } else if c.ok { ok_n += 1 } else { fail_n += 1 }
+        if c.ok && !is_skipped(c) {
+            let shown = if c.path.is_empty() { c.detail.clone() } else { c.path.clone() }
+            out.push("ok   ${c.name}  ${shown}\n")
+        } else {
+            out.push("FAIL ${c.name}  ${c.detail} - ${c.fix}\n")
+        }
+    }
+    out.push("doctor: ${ok_n} ok, ${fail_n} failed, ${skip_n} skipped\n")
+    out
+}
+
+priv fn json_hex_digit(n: u8) -> u8 {
+    if n < 10 { '0' + n } else { 'a' + (n - 10) }
+}
+
+priv fn json_escape(s: str) -> str {
+    let out = std.bytes.Bytes.new()
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b == 34 { out.push_str("\\\"") } else if b == 92 { out.push_str("\\\\") } else if b == 10 { out.push_str("\\n") } else if b == 13 { out.push_str("\\r") } else if b == 9 { out.push_str("\\t") } else if b < 32 { out.push_str("\\u00"); out.push_byte(json_hex_digit(b >> 4)); out.push_byte(json_hex_digit(b & 15)) } else { out.push_byte(b) }
+    }
+    try { out.to_str()? } catch { std.Malformed { .. } => s.clone() }
+}
+
+// Manual JSON: an array of check objects plus ok/failed/skipped counts.
+// All strings are escaped; key order is fixed.
+pub fn render_json(checks: Vec<ToolCheck>) -> str {
+    let out = "{\"checks\":["
+    let ok_n: u64 = 0
+    let fail_n: u64 = 0
+    let skip_n: u64 = 0
+    let first = true
+    for c in checks {
+        let st = status_of(c)
+        if st == "ok" { ok_n += 1 } else if st == "skip" { skip_n += 1 } else { fail_n += 1 }
+        if !first { out.push(",") }
+        first = false
+        let ok_s = if c.ok { "true" } else { "false" }
+        out.push("{\"name\":\"${json_escape(c.name)}\",\"path\":\"${json_escape(c.path)}\",\"ok\":${ok_s},\"detail\":\"${json_escape(c.detail)}\",\"fix\":\"${json_escape(c.fix)}\",\"status\":\"${st}\"}")
+    }
+    out.push("],\"ok\":${ok_n},\"failed\":${fail_n},\"skipped\":${skip_n}}")
+    out
+}
+
+priv fn run_ok(program: str, args: Vec<str>) -> Result<(), str> needs { std.sys.Process } {
+    let cmd = std.sys.Command { program: program.clone(), args: args.clone(), cwd: "", stdout: std.sys.Stream.Capture, stderr: std.sys.Stream.Capture, timeout_ns: 0 }
+    try { std.sys.Process.run(cmd)?; .Ok(()) } catch { std.sys.IoError { .. } => .Err("cannot spawn ${program}"), std.sys.Nonzero { output } => .Err("${program} exited non-zero: ${first_line_or(output.stderr, output.stdout)}") }
+}
+
+// Best-effort squashfs round-trip: pack a probe file with mksquashfs,
+// unpack it with unsquashfs, and assert the content survived. When the
+// tools do not resolve or no tempdir can be created, this is a named
+// skip entry - never a fake ok.
+pub fn squashfs_probe() -> ToolCheck needs { std.sys.Process, std.sys.Env, std.sys.Fs } {
+    let dirs = path_dirs()
+    let mk = find_in_path("mksquashfs", dirs, { p => try { std.sys.Fs.exists(p)? } catch { std.sys.IoError { .. } => false } })
+    let us = find_in_path("unsquashfs", dirs, { p => try { std.sys.Fs.exists(p)? } catch { std.sys.IoError { .. } => false } })
+    if mk.is_empty() || us.is_empty() {
+        return ToolCheck { name: "probe: squashfs round-trip", path: "", ok: false, detail: "skipped: mksquashfs/unsquashfs not resolved on PATH", fix: "install squashfs-tools (e.g. apt install squashfs-tools)" }
+    }
+    let td = try { std.r#test.TempDir.with_prefix("nau-doctor-probe")? } catch { std.sys.IoError { .. } => return ToolCheck { name: "probe: squashfs round-trip", path: "", ok: false, detail: "skipped: cannot create a tempdir for the squashfs round-trip probe", fix: "install squashfs-tools (e.g. apt install squashfs-tools)" } }
+    let base = td.path()
+    let content = "nau doctor squashfs round-trip probe\n"
+    let src = "${base}/probe.txt"
+    let img = "${base}/probe.squashfs"
+    let outdir = "${base}/probe-out"
+    let unpacked = "${base}/probe-out/probe.txt"
+    let made: Result<(), str> = try { std.sys.write_text(src, content)?; .Ok(()) } catch { std.sys.IoError { .. } => .Err("write probe file failed") }
+    let step1: Result<(), str> = match made { .Ok(()) => run_ok(mk, [src, img, "-noappend"]), .Err(e) => .Err(e) }
+    let step2: Result<(), str> = match step1 { .Ok(()) => run_ok(us, ["-d", outdir, "${base}/probe.squashfs"]), .Err(e) => .Err(e) }
+    let read_back: Option<str> = try { .Some(std.sys.Fs.read_text(unpacked)?) } catch { std.sys.IoError { .. } => .None, std.Malformed { .. } => .None }
+    let result: ToolCheck = match step2 {
+        .Ok(()) => if read_back == .Some(content) { ToolCheck { name: "probe: squashfs round-trip", path: "", ok: true, detail: "content survived the round-trip", fix: "" } } else { ToolCheck { name: "probe: squashfs round-trip", path: "", ok: false, detail: "probe file content did not survive the squashfs round-trip", fix: "install squashfs-tools (e.g. apt install squashfs-tools)" } },
+        .Err(e) => ToolCheck { name: "probe: squashfs round-trip", path: "", ok: false, detail: e, fix: "install squashfs-tools (e.g. apt install squashfs-tools)" },
+    }
+    // TempDir is linear: consume it here. A cleanup failure only leaks
+    // the probe tempdir; it must not change the probe verdict above.
+    let cleanup: Result<(), str> = try { std.r#test.TempDir.close(move td)?; .Ok(()) } catch { std.sys.IoError { .. } => .Err("tempdir cleanup failed") }
+    match cleanup { .Ok(()) => result, .Err(_) => result }
+}
+
+test "doctor find_in_path pure" {
+    assert find_in_path("tar", ["/a", "/b"], { p => p == "/b/tar" }) == "/b/tar"
+    assert find_in_path("tar", ["/b", "/a"], { p => p == "/b/tar" }) == "/b/tar"
+    assert find_in_path("tar", ["/a"], { _p => false }) == ""
+    assert find_in_path("tar", [], { _p => true }) == ""
+}
+
+test "doctor render_text golden" {
+    let checks: Vec<ToolCheck> = []
+    checks.push(ToolCheck { name: "tar", path: "/bin/tar", ok: true, detail: "tar (GNU tar) 1.35", fix: "" })
+    checks.push(ToolCheck { name: "curl", path: "", ok: true, detail: "curl 8.0", fix: "" })
+    checks.push(ToolCheck { name: "bwrap", path: "", ok: false, detail: "not found", fix: "install bubblewrap (e.g. apt install bubblewrap)" })
+    checks.push(ToolCheck { name: "linuxx64.efi.stub", path: "", ok: false, detail: "skipped: not probed by Blood doctor v1", fix: "install the systemd boot stub" })
+    assert render_text(checks) == "ok   tar  /bin/tar\nok   curl  curl 8.0\nFAIL bwrap  not found - install bubblewrap (e.g. apt install bubblewrap)\nFAIL linuxx64.efi.stub  skipped: not probed by Blood doctor v1 - install the systemd boot stub\ndoctor: 2 ok, 1 failed, 1 skipped\n"
+    assert render_text([]) == "doctor: 0 ok, 0 failed, 0 skipped\n"
+}
+
+test "doctor render_json golden" {
+    let checks: Vec<ToolCheck> = []
+    checks.push(ToolCheck { name: "tar", path: "/bin/tar", ok: true, detail: "tar (GNU tar) 1.35", fix: "" })
+    checks.push(ToolCheck { name: "bwrap", path: "", ok: false, detail: "not found", fix: "install bubblewrap" })
+    checks.push(ToolCheck { name: "linuxx64.efi.stub", path: "", ok: false, detail: "skipped: not probed by Blood doctor v1", fix: "install the systemd boot stub" })
+    assert render_json(checks) == "{\"checks\":[{\"name\":\"tar\",\"path\":\"/bin/tar\",\"ok\":true,\"detail\":\"tar (GNU tar) 1.35\",\"fix\":\"\",\"status\":\"ok\"},{\"name\":\"bwrap\",\"path\":\"\",\"ok\":false,\"detail\":\"not found\",\"fix\":\"install bubblewrap\",\"status\":\"fail\"},{\"name\":\"linuxx64.efi.stub\",\"path\":\"\",\"ok\":false,\"detail\":\"skipped: not probed by Blood doctor v1\",\"fix\":\"install the systemd boot stub\",\"status\":\"skip\"}],\"ok\":1,\"failed\":1,\"skipped\":1}"
+    assert render_json([]) == "{\"checks\":[],\"ok\":0,\"failed\":0,\"skipped\":0}"
+}
+
+test "doctor json_escape" {
+    assert json_escape("plain") == "plain"
+    assert json_escape("a\"b") == "a\\\"b"
+    assert json_escape("a\\b") == "a\\\\b"
+    assert json_escape("a\tb") == "a\\tb"
+    assert json_escape("a\nb") == "a\\nb"
+    let raw = std.bytes.Bytes.new()
+    raw.push_byte(1)
+    raw.push_byte(31)
+    let s = try { raw.to_str()? } catch { std.Malformed { .. } => "malformed" }
+    assert json_escape(s) == "\\u0001\\u001f"
+}
+
+test "doctor probe_tool via test layers" {
+    provide { std.sys.Env.Test, std.sys.Process.Test } {
+        let missing = probe_tool("nosuchtool", "fix it")
+        assert missing.ok == false
+        assert missing.path == ""
+        assert missing.detail == "not found"
+        assert missing.fix == "fix it"
+        std.sys.Env.Test.set("PATH", "/bin:/usr/bin")
+        let found = probe_tool("tar", "install tar")
+        assert found.ok == true
+        assert found.path == "/bin/tar"
+        assert found.name == "tar"
+    }
+}
+
+test "doctor tool list shapes via test layers" {
+    provide { std.sys.Env.Test, std.sys.Process.Test, std.sys.MemFs } {
+        std.sys.Env.Test.set("PATH", "/bin")
+        assert floor_tools().len() == 5
+        assert floor_tools()[0].name == "mksquashfs"
+        assert floor_tools()[4].name == "curl"
+        assert pod_tools().len() == 9
+        assert pod_tools()[8].name == "c++"
+        assert full_tools().len() == 13
+        assert full_tools()[9].name == "ukify"
+        assert full_tools()[10].name == "linuxx64.efi.stub"
+        assert full_tools()[10].ok == false
+        assert full_tools()[10].detail == "not found"
+        assert full_tools()[10].fix == "the UKI sd-stub was not found in any of: /usr/lib/systemd/boot/efi/linuxx64.efi.stub, /usr/local/lib/systemd/boot/efi/linuxx64.efi.stub, /run/current-system/sw/lib/systemd/boot/efi/linuxx64.efi.stub — install systemd's boot stub (ships with systemd >= 254)"
+        assert full_tools()[12].detail == "skipped: not probed by Blood doctor v1"
+        assert full_tools()[11].name == "veritysetup"
+        assert full_tools()[12].name == "systemd-sysupdate"
+        assert pod_tools()[5].fix == "the sandbox runs every build via sh — /bin or /usr/bin must provide it"
+        assert full_tools()[9].fix == "kernel disk images need ukify to build the UKI (systemd >= 254) — e.g. apt install systemd-ukify, or install systemd system-wide (NixOS systemPackages)"
+        assert full_tools()[11].fix == "kernel disk images need veritysetup for dm-verity (cryptsetup >= 2.4) — e.g. apt install cryptsetup, or install cryptsetup system-wide (NixOS systemPackages)"
+    }
+}
+
+
+test "doctor stub_check found via MemFs" {
+    provide { std.sys.MemFs } {
+        let dir_ok = try { std.sys.Fs.make_dir_all("/run/current-system/sw/lib/systemd/boot/efi")?; true } catch { std.sys.IoError { .. } => false }
+        assert dir_ok == true
+        let wrote = try { std.sys.write_text("/run/current-system/sw/lib/systemd/boot/efi/linuxx64.efi.stub", "stub")?; true } catch { std.sys.IoError { .. } => false }
+        assert wrote == true
+        let c = stub_check()
+        assert c.ok == true
+        assert c.name == "linuxx64.efi.stub"
+        assert c.path == "/run/current-system/sw/lib/systemd/boot/efi/linuxx64.efi.stub"
+        assert c.detail == "found at /run/current-system/sw/lib/systemd/boot/efi/linuxx64.efi.stub"
+    }
+}
+
+test "doctor stub_check absent via MemFs" {
+    provide { std.sys.MemFs } {
+        let c = stub_check()
+        assert c.ok == false
+        assert c.path == ""
+        assert c.detail == "not found"
+    }
+}
+
+test "doctor squashfs_probe skips when unresolved" {
+    provide { std.sys.Env.Test, std.sys.Process.Test, std.sys.MemFs } {
+        let p = squashfs_probe()
+        assert p.name == "probe: squashfs round-trip"
+        assert p.ok == false
+        assert p.detail.starts_with("skipped:")
+    }
+}

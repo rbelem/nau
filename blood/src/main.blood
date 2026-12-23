@@ -1,0 +1,543 @@
+namespace nau
+
+// CLI dispatch. Exits: help/version 0; doctor/chart failures 1;
+// usage/unknown/not-ported 2. Legacy verbs fold to chart.
+
+priv fn cli_at(args: Vec<str>, i: u64) -> str {
+    if i < args.len() { args[i].clone() } else { "" }
+}
+
+priv fn cli_join(items: Vec<str>, sep: str) -> str {
+    let out = ""
+    let first = true
+    for item in items {
+        if !first { out.push(sep) }
+        first = false
+        out.push(item)
+    }
+    out
+}
+
+priv fn cli_json_escape(s: str) -> str {
+    let out = std.bytes.Bytes.new()
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b == 34 { out.push_str("\\\"") } else if b == 92 { out.push_str("\\\\") } else if b == 10 { out.push_str("\\n") } else if b == 13 { out.push_str("\\r") } else if b == 9 { out.push_str("\\t") } else { out.push_byte(b) }
+    }
+    try { out.to_str()? } catch { std.Malformed { .. } => s.clone() }
+}
+
+priv fn cli_json_str(s: str) -> str {
+    "\"${cli_json_escape(s)}\""
+}
+
+priv fn cli_json_list(items: Vec<str>) -> str {
+    let quoted: Vec<str> = []
+    for item in items { quoted.push(cli_json_str(item.clone())) }
+    cli_join(quoted, ",")
+}
+
+priv fn cli_out(text: str) needs { std.sys.Stdio } {
+    try { std.sys.Stdio.write_out(text)? } catch { std.sys.IoError { .. } => std.sys.Stdio.eprintln("nau: cannot write output") }
+}
+
+priv fn cli_err(text: str) needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln(text)
+}
+
+priv fn cli_usage(msg: str) -> u8 needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln(msg)
+    2
+}
+
+priv fn cli_read_chart(file: str) -> Result<ChartDoc, str> needs { std.sys.Fs } {
+    let got: Option<str> = try { .Some(std.sys.Fs.read_text(file.clone())?) } catch { std.sys.IoError { .. } => .None, std.Malformed { .. } => .None }
+    let .Some(text) = got else { return .Err("nau: cannot read ${file}") }
+    parse_chart(text)
+}
+
+// Read/parse failure: error reported, empty doc returned.
+priv fn cli_read_report(file: str) -> ChartDoc needs { std.sys.Fs, std.sys.Stdio } {
+    match cli_read_chart(file) {
+        .Ok(d) => d,
+        .Err(e) => {
+            cli_err(e.clone())
+            ChartDoc { kind: "", fields: Value.Table([]) }
+        }
+    }
+}
+
+priv fn cli_write_text(path: str, text: str) -> bool needs { std.sys.Fs } {
+    try { std.sys.write_text(path, text)?; true } catch { std.sys.IoError { .. } => false }
+}
+
+priv fn cli_make_dir_all(dir: str) -> bool needs { std.sys.Fs } {
+    try { std.sys.Fs.make_dir_all(dir)?; true } catch { std.sys.IoError { .. } => false }
+}
+
+priv fn cli_exists(path: str) -> bool needs { std.sys.Fs } {
+    try { std.sys.Fs.exists(path)? } catch { std.sys.IoError { .. } => false }
+}
+
+priv fn cli_list_len(dir: str) -> u64 needs { std.sys.Fs } {
+    try { std.sys.Fs.list(dir)?.len() } catch { std.sys.IoError { .. } => 0 }
+}
+
+priv fn cli_cache_dir_from(xdg: str, home: str) -> str {
+    if !xdg.is_empty() { return path_join(xdg, "nau") }
+    if !home.is_empty() { return path_join(path_join(home, ".cache"), "nau") }
+    ".cache/nau"
+}
+
+priv fn cli_cache_dir() -> str needs { std.sys.Env } {
+    cli_cache_dir_from(std.sys.Env.var("XDG_CACHE_HOME") ?? "", std.sys.Env.var("HOME") ?? "")
+}
+
+priv fn cli_verbs() -> Vec<str> {
+    ["chart", "build", "image", "index", "deps", "search", "doctor", "check", "lint", "audit", "lock", "eval", "versions", "completion", "push", "pull", "serve", "peers", "export", "build-request", "cache", "key", "ca", "ship", "peer", "trust", "pool", "runtime", "pod", "run", "test", "verify-image", "snap", "info", "list", "workers"]
+}
+
+priv fn cli_completion_text(shell: str) -> str {
+    let verbs = cli_join(cli_verbs(), " ")
+    if shell == "bash" {
+        return "# nau bash completion\n_nau() {\n  local cur=\"$${COMP_WORDS[COMP_CWORD]}\"\n  COMPREPLY=( $(compgen -W ${verbs} -- $$cur) )\n}\ncomplete -F _nau nau\n"
+    }
+    if shell == "zsh" {
+        return "#compdef nau\n# nau zsh completion\n_nau() {\n  local -a verbs=(${verbs})\n  _describe 'nau verb' verbs\n}\ncompdef _nau nau\n"
+    }
+    let out = "# nau fish completion\n"
+    for v in cli_verbs() {
+        out.push("complete -c nau -f -n '__fish_use_subcommand' -a ${v}\n")
+    }
+    out
+}
+
+pub fn help_text() -> str {
+    let out = "nau (Blood) 0.1.0\n"
+    out.push("usage: nau <verb> [args]\n")
+    out.push("\nimplemented:\n")
+    out.push("  doctor [--pod] [--json]\n")
+    out.push("  chart check|eval|lock|lint|deps <file> [--json] [--offline] [--output FILE]\n")
+    out.push("  build snap <chart> <stage> <out.snap>\n")
+    out.push("  build cache info\n")
+    out.push("  pod list <file>\n")
+    out.push("  completion <bash|zsh|fish>\n")
+    out.push("  -h, --help   -V, --version   help\n")
+    out.push("\nnot-yet-ported to Blood (exit 2):\n")
+    out.push("  chart versions|audit|search|index\n")
+    out.push("  image build|test|verify\n")
+    out.push("  ship push|pull\n")
+    out.push("  peer serve|browse|export\n")
+    out.push("  trust, key, ca\n")
+    out.push("  pool, workers, build-request\n")
+    out.push("  runtime\n")
+    out.push("  pod add|sync|refresh|rollback|gc|secrets|run|shellenv|declare|remove|update|rebuild\n")
+    out.push("  run, test, verify-image\n")
+    out.push("  cache clear|prune\n")
+    out.push("  deps fetch\n")
+    out.push("  search, index\n")
+    out.push("\nlegacy aliases:\n")
+    out.push("  check eval lock lint audit search index deps push pull serve peers export\n")
+    out.push("  check/eval/lock/lint/deps fold to chart; the rest are named not-yet-ported above.\n")
+    out.push("\ndomain namespaces:\n")
+    out.push("  chart build image ship peer trust pool\n")
+    out.push("  pod runtime doctor completion\n")
+    out
+}
+
+priv fn cli_is_not_ported(a0: str) -> bool {
+    if a0 == "image" { return true }
+    if a0 == "ship" { return true }
+    if a0 == "peer" { return true }
+    if a0 == "peers" { return true }
+    if a0 == "trust" { return true }
+    if a0 == "pool" { return true }
+    if a0 == "runtime" { return true }
+    if a0 == "run" { return true }
+    if a0 == "test" { return true }
+    if a0 == "verify-image" { return true }
+    if a0 == "build-request" { return true }
+    if a0 == "serve" { return true }
+    if a0 == "push" { return true }
+    if a0 == "pull" { return true }
+    if a0 == "export" { return true }
+    if a0 == "key" { return true }
+    if a0 == "ca" { return true }
+    if a0 == "workers" { return true }
+    if a0 == "worker" { return true }
+    if a0 == "search" { return true }
+    if a0 == "index" { return true }
+    if a0 == "audit" { return true }
+    if a0 == "versions" { return true }
+    if a0 == "browse" { return true }
+    false
+}
+
+priv fn cli_route_chart(args: Vec<str>) -> str {
+    let sub = cli_at(args, 1)
+    if sub == "deps" && cli_at(args, 2) == "fetch" { return "not-ported" }
+    if sub == "check" || sub == "eval" || sub == "lock" || sub == "lint" || sub == "deps" {
+        return "chart ${sub}"
+    }
+    if sub == "versions" || sub == "audit" || sub == "search" || sub == "index" || sub == "eval-worker" || sub == "check-worker" {
+        return "not-ported"
+    }
+    if sub == "workers" || sub == "worker" { return "not-ported" }
+    "unknown"
+}
+
+priv fn cli_route_build(args: Vec<str>) -> str {
+    let sub = cli_at(args, 1)
+    if sub == "snap" { return "build snap" }
+    if sub == "cache" {
+        if cli_at(args, 2) == "info" { return "build cache info" }
+        return "not-ported"
+    }
+    "unknown"
+}
+
+priv fn cli_route_pod(args: Vec<str>) -> str {
+    let sub = cli_at(args, 1)
+    if sub == "list" { return "pod list" }
+    if sub == "add" { return "not-ported" }
+    if sub == "declare" { return "not-ported" }
+    if sub == "remove" { return "not-ported" }
+    if sub == "sync" { return "not-ported" }
+    if sub == "refresh" { return "not-ported" }
+    if sub == "rollback" { return "not-ported" }
+    if sub == "gc" { return "not-ported" }
+    if sub == "secrets" { return "not-ported" }
+    if sub == "run" { return "not-ported" }
+    if sub == "shellenv" { return "not-ported" }
+    if sub == "update" { return "not-ported" }
+    if sub == "rebuild" { return "not-ported" }
+    "unknown"
+}
+
+// Pure classifier over std.os.args() (no program name).
+// Implemented: canonical; unported: "not-ported"; else "unknown".
+pub fn route(args: Vec<str>) -> str {
+    if args.is_empty() { return "help" }
+    let a0 = args[0].clone()
+    if a0 == "--help" || a0 == "-h" || a0 == "help" { return "help" }
+    if a0 == "--version" || a0 == "-V" { return "version" }
+    if a0 == "doctor" { return "doctor" }
+    if a0 == "chart" { return cli_route_chart(args.clone()) }
+    if a0 == "build" { return cli_route_build(args.clone()) }
+    if a0 == "pod" { return cli_route_pod(args.clone()) }
+    if a0 == "completion" { return "completion" }
+    if a0 == "check" || a0 == "eval" || a0 == "lock" || a0 == "lint" || a0 == "deps" {
+        if a0 == "deps" && cli_at(args, 1) == "fetch" { return "not-ported" }
+        return "chart ${a0}"
+    }
+    if a0 == "cache" {
+        if cli_at(args, 1) == "info" { return "build cache info" }
+        if cli_at(args, 1) == "clear" || cli_at(args, 1) == "prune" { return "not-ported" }
+        return "unknown"
+    }
+    if cli_is_not_ported(a0.clone()) { return "not-ported" }
+    "unknown"
+}
+
+priv fn cli_emit_text(text: str, output: str, code: u8) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    if output.is_empty() {
+        cli_out("${text}\n")
+        return code
+    }
+    if cli_write_text(output.clone(), "${text}\n") { return code }
+    cli_err("nau: cannot write ${output}")
+    1
+}
+
+priv fn cli_emit_result(r: Result<str, str>, output: str) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    match r {
+        .Ok(text) => cli_emit_text(text, output, 0),
+        .Err(e) => {
+            cli_err(e.clone())
+            1
+        }
+    }
+}
+
+priv fn cli_chart_check(doc: ChartDoc, file: str, json: bool, output: str) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    let diags = validate_snap(doc)
+    let has_error = false
+    for d in diags.clone() {
+        if !d.starts_with("warning: ") { has_error = true }
+    }
+    let text: str = ""
+    if json {
+        text = "{\"file\":${cli_json_str(file.clone())},\"diagnostics\":[${cli_json_list(diags.clone())}]}"
+    } else if diags.is_empty() {
+        text = "ok: ${file}"
+    } else {
+        text = cli_join(diags.clone(), "\n")
+    }
+    let code: u8 = if has_error { 1 } else { 0 }
+    cli_emit_text(text, output, code)
+}
+
+priv fn cli_chart(args: Vec<str>, sub: str) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    let start: u64 = if cli_at(args, 0) == "chart" { 2 } else { 1 }
+    if sub == "deps" && cli_at(args, start) == "show" { start += 1 }
+    let usage = "usage: nau chart ${sub} <file> [--json] [--offline] [--output FILE]"
+    let file: str = ""
+    let output: str = ""
+    let json: bool = false
+    let i: u64 = start
+    while i < args.len() {
+        let a = args[i].clone()
+        if a == "--json" {
+            json = true
+        } else if a == "--offline" {
+            // Documented no-op: no network touched.
+        } else if a == "--output" {
+            i += 1
+            if i >= args.len() { return cli_usage(usage.clone()) }
+            output = args[i].clone()
+        } else if a.starts_with("-") {
+            return cli_usage(usage.clone())
+        } else if file.is_empty() {
+            file = a.clone()
+        } else {
+            return cli_usage(usage.clone())
+        }
+        i += 1
+    }
+    if file.is_empty() { return cli_usage(usage.clone()) }
+    let doc = cli_read_report(file.clone())
+    if doc.kind.is_empty() { return 1 }
+    if sub == "check" || sub == "lint" {
+        return cli_chart_check(doc, file, json, output)
+    }
+    if sub == "eval" {
+        return cli_emit_result(manifest_json(doc), output)
+    }
+    if sub == "lock" {
+        // Single-chart v1 lock.
+        let docs: Vec<ChartDoc> = [doc]
+        return cli_emit_result(lock_json(docs), output)
+    }
+    // Single-chart v1: external requirements report missing (exit 1).
+    match deps_order([doc]) {
+        .Ok(order) => {
+            let text: str = ""
+            if json {
+                text = "[${cli_json_list(order.clone())}]"
+            } else {
+                text = cli_join(order.clone(), "\n")
+            }
+            cli_emit_text(text, output, 0)
+        }
+        .Err(e) => {
+            cli_err(e.clone())
+            1
+        }
+    }
+}
+
+priv fn cli_doctor(args: Vec<str>) -> u8 needs { std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    let pod_flag = false
+    let json = false
+    let i: u64 = 1
+    while i < args.len() {
+        let a = args[i].clone()
+        if a == "--pod" || a.starts_with("--pod=") {
+            // --pod=<name>: name unused in v1.
+            pod_flag = true
+            if a == "--pod" && i + 1 < args.len() && !args[i + 1].starts_with("-") { i += 1 }
+        } else if a == "--json" {
+            json = true
+        } else {
+            return cli_usage("usage: nau doctor [--pod] [--json]")
+        }
+        i += 1
+    }
+    let checks = if pod_flag { pod_tools() } else { full_tools() }
+    checks.push(squashfs_probe())
+    let failed = false
+    for c in checks.clone() {
+        if !c.ok && !c.detail.starts_with("skipped:") { failed = true }
+    }
+    let text = if json { "${render_json(checks.clone())}\n" } else { render_text(checks.clone()) }
+    cli_out(text)
+    if failed { 1 } else { 0 }
+}
+
+priv fn cli_build_snap(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Process } {
+    if args.len() != 5 {
+        return cli_usage("usage: nau build snap <chart> <stage> <out.snap>")
+    }
+    let chart = args[2].clone()
+    let stage = args[3].clone()
+    let out = args[4].clone()
+    let doc = cli_read_report(chart.clone())
+    if doc.kind.is_empty() { return 1 }
+    let yaml = match snap_yaml(doc) {
+        .Ok(y) => y.clone(),
+        .Err(e) => {
+            cli_err(e.clone())
+            ""
+        }
+    }
+    if yaml.is_empty() { return 1 }
+    let meta_dir = path_join(stage.clone(), "meta")
+    if !cli_make_dir_all(meta_dir.clone()) {
+        cli_err("nau: cannot write ${meta_dir}")
+        return 1
+    }
+    let yaml_path = path_join(meta_dir, "snap.yaml")
+    if !cli_write_text(yaml_path.clone(), yaml.clone()) {
+        cli_err("nau: cannot write ${yaml_path}")
+        return 1
+    }
+    match build_snap(stage.clone(), out.clone()) {
+        .Ok(_) => {
+            cli_out("ok: ${out}\n")
+            0
+        }
+        .Err(e) => {
+            cli_err(e.clone())
+            1
+        }
+    }
+}
+
+priv fn cli_cache_info(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio } {
+    if args.len() < 2 || args.len() > 3 || args[args.len() - 1] != "info" {
+        return cli_usage("usage: nau build cache info")
+    }
+    let dir = cli_cache_dir()
+    let present = cli_exists(dir.clone())
+    let shown = if present { "true" } else { "false" }
+    let count: u64 = if present { cli_list_len(dir.clone()) } else { 0 }
+    let out = "cache_dir: ${dir}\nexists: ${shown}\nentries: ${count}\n"
+    cli_out(out)
+    0
+}
+
+priv fn cli_pod_list(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    if args.len() != 3 {
+        return cli_usage("usage: nau pod list <file>")
+    }
+    let file = args[2].clone()
+    let doc = cli_read_report(file.clone())
+    if doc.kind.is_empty() { return 1 }
+    // docs=[] v1: versions render "!" (see pod_list_render).
+    let docs: Vec<ChartDoc> = []
+    cli_out(pod_list_render(doc, docs))
+    0
+}
+
+priv fn cli_completion(args: Vec<str>) -> u8 needs { std.sys.Stdio } {
+    if args.len() != 2 {
+        return cli_usage("usage: nau completion <bash|zsh|fish>")
+    }
+    let shell = args[1].clone()
+    if shell != "bash" && shell != "zsh" && shell != "fish" {
+        return cli_usage("usage: nau completion <bash|zsh|fish>")
+    }
+    cli_out(cli_completion_text(shell))
+    0
+}
+
+pub fn main() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process } {
+    let args = std.os.args()
+    let r = route(args.clone())
+    if r == "help" {
+        cli_out(help_text())
+        return 0
+    }
+    if r == "version" {
+        cli_out("nau (Blood) 0.1.0\n")
+        return 0
+    }
+    if r == "doctor" { return cli_doctor(args.clone()) }
+    if r == "chart check" { return cli_chart(args.clone(), "check") }
+    if r == "chart eval" { return cli_chart(args.clone(), "eval") }
+    if r == "chart lock" { return cli_chart(args.clone(), "lock") }
+    if r == "chart lint" { return cli_chart(args.clone(), "lint") }
+    if r == "chart deps" { return cli_chart(args.clone(), "deps") }
+    if r == "build snap" { return cli_build_snap(args.clone()) }
+    if r == "build cache info" { return cli_cache_info(args.clone()) }
+    if r == "pod list" { return cli_pod_list(args.clone()) }
+    if r == "completion" { return cli_completion(args.clone()) }
+    if r == "not-ported" {
+        cli_err("nau: ${cli_join(args.clone(), " ")}: not-yet-ported-to-Blood")
+        return 2
+    }
+    cli_err("nau: unknown verb '${cli_join(args, " ")}'")
+    cli_err("usage: nau --help")
+    2
+}
+
+test "cli route table" {
+    assert route([]) == "help"
+    assert route(["--help"]) == "help"
+    assert route(["-h"]) == "help"
+    assert route(["help"]) == "help"
+    assert route(["--version"]) == "version"
+    assert route(["-V"]) == "version"
+    assert route(["doctor"]) == "doctor"
+    assert route(["doctor", "--pod", "--json"]) == "doctor"
+    assert route(["chart", "check", "x.nchart"]) == "chart check"
+    assert route(["chart", "eval", "x.nchart"]) == "chart eval"
+    assert route(["eval", "x.nchart"]) == "chart eval"
+    assert route(["check", "x.nchart"]) == "chart check"
+    assert route(["lock", "x.nchart"]) == "chart lock"
+    assert route(["lint", "x.nchart"]) == "chart lint"
+    assert route(["deps", "x.nchart"]) == "chart deps"
+    assert route(["deps", "fetch"]) == "not-ported"
+    assert route(["build", "snap", "c", "s", "o"]) == "build snap"
+    assert route(["build", "cache", "info"]) == "build cache info"
+    assert route(["pod", "list", "pod.nchart"]) == "pod list"
+    assert route(["completion", "bash"]) == "completion"
+    assert route(["image", "build"]) == "not-ported"
+    assert route(["browse"]) == "not-ported"
+    assert route(["chart", "workers"]) == "not-ported"
+    assert route(["pod", "sync"]) == "not-ported"
+    assert route(["pod", "update"]) == "not-ported"
+    assert route(["pod", "rebuild"]) == "not-ported"
+    assert route(["cache", "info"]) == "build cache info"
+    assert route(["cache", "clear"]) == "not-ported"
+    assert route(["chart", "deps", "fetch"]) == "not-ported"
+    assert route(["chart", "deps", "show", "x"]) == "chart deps"
+    assert route(["deps", "show", "x"]) == "chart deps"
+    assert route(["chart", "eval-worker"]) == "not-ported"
+    assert route(["chart", "versions"]) == "not-ported"
+    assert route(["search"]) == "not-ported"
+    assert route(["frobnicate"]) == "unknown"
+    assert route(["chart"]) == "unknown"
+    assert route(["chart", "frobnicate"]) == "unknown"
+}
+
+test "cli help contains every verb" {
+    let text = help_text()
+    for v in cli_verbs() {
+        assert text.contains(v.clone())
+    }
+    assert text.contains("nau (Blood) 0.1.0")
+}
+
+test "cli completion contains verbs" {
+    let bash = cli_completion_text("bash")
+    let zsh = cli_completion_text("zsh")
+    let fish = cli_completion_text("fish")
+    for v in cli_verbs() {
+        assert bash.contains(v.clone())
+        assert zsh.contains(v.clone())
+        assert fish.contains(v.clone())
+    }
+    assert bash.starts_with("# nau bash completion")
+    assert zsh.starts_with("#compdef nau")
+}
+
+test "cli cache dir from env values" {
+    assert cli_cache_dir_from("/xdg", "/home/u") == "/xdg/nau"
+    assert cli_cache_dir_from("", "/home/u") == "/home/u/.cache/nau"
+    assert cli_cache_dir_from("", "") == ".cache/nau"
+}
+
+test "scaffold greets" {
+    assert help_text().contains("nau (Blood) 0.1.0")
+}

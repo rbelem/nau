@@ -1,0 +1,430 @@
+namespace nau
+
+// Snap packaging of an existing stage dir (Blood port of the pack tail of
+// crates/nau-build/src/snap.rs `build_snap`): render meta/snap.yaml from a
+// snap chart doc, and pack a stage directory with mksquashfs.
+//
+// snap_yaml is a deliberate subset of Rust `SnapMeta::to_yaml` (serde_yaml
+// over the full struct): name, version, summary, architectures, and apps
+// (command + plugs per app). Missing name/version are core checks done
+// inline here; this module does not depend on eval.blood's validate_snap.
+// Scalars are single-quoted when plain YAML would read them back as a
+// non-string (numeric-looking version "2.10", bool/null words, ": " inside),
+// matching serde_yaml's emission for the Rust metadata subset. Scalars
+// holding control characters (chart \n/\t escapes) are double-quoted with
+// escapes instead, as serde_yaml does: single-quoting them would fold the
+// break and read back different text.
+//
+// mksquashfs_argv mirrors the Rust pack invocation for the default (zstd)
+// path: stage, out, -noappend, -comp zstd -Xcompression-level 6 -b 1M,
+// -all-root. Rust adds -no-progress only when child stderr is buffered;
+// Blood captures child output, so the buffered branch applies here too.
+
+pub fn snap_yaml(doc: ChartDoc) -> Result<str, str> {
+    let name = snap_name(doc)
+    if name.is_empty() {
+        return .Err("missing name")
+    }
+    let version = snap_version(doc)
+    if version.is_empty() {
+        return .Err("missing version")
+    }
+    let out = "name: ${bs_yaml_scalar(name)}\n"
+    out.push("version: ${bs_yaml_scalar(version)}\n")
+    let summary = bs_field_str(doc, "summary")
+    if !summary.is_empty() {
+        out.push("summary: ${bs_yaml_scalar(summary)}\n")
+    }
+    out.push("architectures:\n")
+    for arch in bs_arch_list(doc) {
+        out.push("  - ${bs_yaml_scalar(arch)}\n")
+    }
+    let apps = bs_app_entries(doc)
+    if !apps.is_empty() {
+        out.push("apps:\n")
+        for entry in apps {
+            out.push("  ${bs_yaml_scalar(entry.0)}:\n")
+            let command = bs_app_command(entry.1)
+            if !command.is_empty() {
+                out.push("    command: ${bs_yaml_scalar(command)}\n")
+            }
+            let plugs = bs_plug_list(entry.1)
+            if !plugs.is_empty() {
+                out.push("    plugs:\n")
+                for plug in plugs {
+                    out.push("      - ${bs_yaml_scalar(plug)}\n")
+                }
+            }
+        }
+    }
+    .Ok(out)
+}
+
+// The mksquashfs argument list (program name excluded, mirroring Rust
+// `Command::new(mksquashfs).arg(...)`): see the header for the flag source.
+pub fn mksquashfs_argv(stage: str, out: str) -> Vec<str> {
+    [stage.clone(), out.clone(), "-noappend", "-comp", "zstd", "-Xcompression-level", "6", "-b", "1M", "-all-root", "-no-progress"]
+}
+
+// Pack `stage` into the squashfs image at `out` by running mksquashfs.
+// Ok(out) on a zero exit; Err carries the exit code and an output snippet
+// (first non-empty line of stderr, else stdout) on a nonzero exit.
+pub fn build_snap(stage: str, out: str) -> Result<str, str> needs { std.sys.Process, std.sys.Fs } {
+    let stage_ok = try { std.sys.Fs.exists(stage)? } catch { std.sys.IoError { .. } => false }
+    if !stage_ok {
+        return .Err("stage not found: ${stage}")
+    }
+    let argv = mksquashfs_argv(stage, out)
+    let cmd = std.sys.Command { program: "mksquashfs", args: argv, cwd: "", stdout: std.sys.Stream.Capture, stderr: std.sys.Stream.Capture, timeout_ns: 0 }
+    let output = try { std.sys.Process.run_status(cmd)? } catch { std.sys.IoError { .. } => return .Err("mksquashfs failed to execute") }
+    let code = bs_exit_code(output.status)
+    if code == 0 {
+        .Ok(out.clone())
+    } else {
+        .Err("mksquashfs failed (exit ${code}): ${bs_snippet(output.stderr, output.stdout)}")
+    }
+}
+
+priv fn bs_value_str(v: Value) -> str {
+    match v {
+        .Str(s) => s.clone(),
+        _ => "",
+    }
+}
+
+priv fn bs_table_str(v: Value, key: str) -> str {
+    let got = table_get(v, key)
+    let .Some(inner) = got else { return "" }
+    bs_value_str(inner)
+}
+
+priv fn bs_field_str(doc: ChartDoc, key: str) -> str {
+    bs_table_str(doc.fields, key)
+}
+
+priv fn bs_str_items(v: Value) -> Vec<str> {
+    let out: Vec<str> = []
+    if v is .Str(s) {
+        if s != "" {
+            out.push(s.clone())
+        }
+        return out
+    }
+    let .List(items) = v else { return out }
+    for item in items {
+        if item is .Str(s) {
+            if s != "" {
+                out.push(s.clone())
+            }
+        }
+    }
+    out
+}
+
+priv fn bs_arch_list(doc: ChartDoc) -> Vec<str> {
+    let got = table_get(doc.fields, "architectures")
+    let .Some(v) = got else { return ["amd64"] }
+    let items = bs_str_items(v)
+    if items.is_empty() { ["amd64"] } else { items }
+}
+
+// App entries sorted by app name, matching Rust's BTreeMap app order.
+priv fn bs_app_entries(doc: ChartDoc) -> Vec<(str, Value)> {
+    let got = table_get(doc.fields, "apps")
+    let .Some(v) = got else { return [] }
+    let .Table(pairs) = v else { return [] }
+    let names: Vec<str> = []
+    for pair in pairs.clone() {
+        names.push(pair.0.clone())
+    }
+    names.sort()
+    let out: Vec<(str, Value)> = []
+    let prev: str = ""
+    let have_prev = false
+    for name in names {
+        if have_prev && name == prev { continue }
+        let app = table_get(Value.Table(pairs.clone()), name) ?? Value.Bool(false)
+        let entry = (name.clone(), app)
+        out.push(move entry)
+        prev = name.clone()
+        have_prev = true
+    }
+    out
+}
+
+priv fn bs_app_command(app: Value) -> str {
+    if app is .Str(s) {
+        return s.clone()
+    }
+    bs_table_str(app, "command")
+}
+
+priv fn bs_plug_list(app: Value) -> Vec<str> {
+    let got = table_get(app, "plugs")
+    let .Some(v) = got else { return [] }
+    bs_str_items(v)
+}
+
+priv fn bs_first_nonempty_line(text: str) -> str {
+    for line in text.lines() {
+        let t = line.trim()
+        if !t.is_empty() { return t.clone() }
+    }
+    ""
+}
+
+priv fn bs_snippet(stderr_text: str, stdout_text: str) -> str {
+    let first = bs_first_nonempty_line(stderr_text)
+    let picked = if first.is_empty() { bs_first_nonempty_line(stdout_text) } else { first }
+    if picked.is_empty() { "no output" } else { picked }
+}
+
+priv fn bs_is_digit(b: u8) -> bool {
+    b >= '0' && b <= '9'
+}
+
+// True when plain YAML would read the scalar back as a number: an optional
+// sign, digits with at most one dot, and an optional exponent (so "2.10"
+// and "2024" qualify but "1.2.3" and "v2" do not).
+priv fn bs_numeric_like(s: str) -> bool {
+    if s.is_empty() { return false }
+    let i: u64 = 0
+    let b0 = s.byte(0)
+    if b0 == '+' || b0 == '-' { i = 1 }
+    if i >= s.len() { return false }
+    let digits: u64 = 0
+    let dot = false
+    while i < s.len() {
+        let b = s.byte(i)
+        if bs_is_digit(b) {
+            digits += 1
+        } else if b == '.' && !dot {
+            dot = true
+        } else if b == 'e' || b == 'E' {
+            let j: u64 = i + 1
+            if j < s.len() && (s.byte(j) == '+' || s.byte(j) == '-') { j += 1 }
+            if j >= s.len() { return false }
+            while j < s.len() {
+                if !bs_is_digit(s.byte(j)) { return false }
+                j += 1
+            }
+            return digits > 0
+        } else {
+            return false
+        }
+        i += 1
+    }
+    digits > 0
+}
+
+priv fn bs_needs_quote(s: str) -> bool {
+    if s.is_empty() { return true }
+    if bs_numeric_like(s) { return true }
+    for w in ["true", "True", "TRUE", "false", "False", "FALSE", "yes", "Yes", "YES", "no", "No", "NO", "on", "On", "ON", "off", "Off", "OFF", "null", "Null", "NULL", "~", "inf", "Inf", "INF", "infinity", ".inf", ".Inf", ".INF", "nan", "NaN", "NAN", ".nan", "...", "---"] {
+        if s == w { return true }
+    }
+    let first = s.byte(0)
+    if first == ' ' || s.byte(s.len() - 1) == ' ' { return true }
+    if s.byte(s.len() - 1) == ':' { return true }
+    if first == '-' || first == '?' || first == ':' || first == ',' || first == '[' || first == ']' || first == '{' || first == '}' || first == '#' || first == '&' || first == '*' || first == '!' || first == '|' || first == '>' || first == 39 || first == '"' || first == '%' || first == '@' || first == 96 { return true }
+    let i: u64 = 0
+    while i < s.len() {
+        let b = s.byte(i)
+        if b == 10 { return true }
+        if i + 1 < s.len() {
+            let n = s.byte(i + 1)
+            if b == ':' && n == ' ' { return true }
+            if b == ' ' && n == '#' { return true }
+        }
+        i += 1
+    }
+    false
+}
+
+priv fn bs_needs_dquote(s: str) -> bool {
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b < 32 || b == 127 { return true }
+    }
+    false
+}
+
+priv fn bs_hex_digit(n: u8) -> u8 {
+    if n < 10 { 48 + n } else { 87 + n }
+}
+
+// Double-quoted emission for scalars holding control characters, with
+// YAML escapes (\n, \t, \r, \" , \\, other controls as \xHH).
+priv fn bs_dquote(s: str) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_byte(34)
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b == 34 {
+            out.push_byte(92)
+            out.push_byte(34)
+        } else if b == 92 {
+            out.push_byte(92)
+            out.push_byte(92)
+        } else if b == 10 {
+            out.push_byte(92)
+            out.push_byte(110)
+        } else if b == 9 {
+            out.push_byte(92)
+            out.push_byte(116)
+        } else if b == 13 {
+            out.push_byte(92)
+            out.push_byte(114)
+        } else if b < 32 || b == 127 {
+            out.push_byte(92)
+            out.push_byte(120)
+            out.push_byte(bs_hex_digit(b / 16))
+            out.push_byte(bs_hex_digit(b % 16))
+        } else {
+            out.push_byte(b)
+        }
+    }
+    out.push_byte(34)
+    try { out.to_str()? } catch { std.Malformed { .. } => s.clone() }
+}
+
+// Emit a scalar plain when YAML reads it back as the same string; otherwise
+// single-quote it (doubling embedded quotes), as serde_yaml does.
+priv fn bs_yaml_scalar(s: str) -> str {
+    if bs_needs_dquote(s) { return bs_dquote(s) }
+    if !bs_needs_quote(s) { return s.clone() }
+    let out = std.bytes.Bytes.new()
+    out.push_byte(39)
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b == 39 {
+            out.push_byte(39)
+            out.push_byte(39)
+        } else {
+            out.push_byte(b)
+        }
+    }
+    out.push_byte(39)
+    try { out.to_str()? } catch { std.Malformed { .. } => s.clone() }
+}
+
+priv fn bs_exit_code(status: std.sys.Exit) -> i64 {
+    match status {
+        std.sys.Exit.Code { code } => code.to_i64(),
+        std.sys.Exit.Signal { number } => 128 + number.to_i64(),
+        std.sys.Exit.Unknown => -1,
+    }
+}
+
+priv fn bs_expect_doc(text: str) -> ChartDoc {
+    match parse_chart(text) {
+        .Ok(d) => d,
+        .Err(_) => {
+            assert false
+            ChartDoc { kind: "", fields: Value.Table([]) }
+        }
+    }
+}
+
+priv fn bs_yaml_ok(doc: ChartDoc) -> str {
+    match snap_yaml(doc) {
+        .Ok(y) => y.clone(),
+        .Err(_) => {
+            assert false
+            ""
+        }
+    }
+}
+
+priv fn bs_yaml_err(doc: ChartDoc) -> str {
+    match snap_yaml(doc) {
+        .Err(e) => e.clone(),
+        .Ok(_) => "",
+    }
+}
+
+test "buildsnap yaml golden full" {
+    let doc = bs_expect_doc("snap {\n  name = \"hello\"\n  version = \"1.2.3\"\n  summary = \"Says hello\"\n  architectures = [\"amd64\"]\n  apps = {\n    hello = {\n      command = \"bin/hello\"\n      plugs = [\"home\", \"network\"]\n    }\n  }\n}\n")
+    assert bs_yaml_ok(doc) == "name: hello\nversion: 1.2.3\nsummary: Says hello\narchitectures:\n  - amd64\napps:\n  hello:\n    command: bin/hello\n    plugs:\n      - home\n      - network\n"
+}
+
+test "buildsnap yaml defaults architectures and omits absent optional lines" {
+    let doc = bs_expect_doc("snap {\n  name = \"minimal\"\n  version = \"1.0\"\n}\n")
+    assert bs_yaml_ok(doc) == "name: minimal\nversion: '1.0'\narchitectures:\n  - amd64\n"
+}
+
+test "buildsnap yaml keeps declared architectures in order" {
+    let doc = bs_expect_doc("snap {\n  name = \"multi\"\n  version = \"0.1\"\n  architectures = [\"arm64\", \"amd64\"]\n}\n")
+    assert bs_yaml_ok(doc) == "name: multi\nversion: '0.1'\narchitectures:\n  - arm64\n  - amd64\n"
+}
+
+test "buildsnap yaml sorts apps and omits empty plugs" {
+    let doc = bs_expect_doc("snap {\n  name = \"ordered\"\n  version = \"1.0\"\n  apps = {\n    zeta = { command = \"bin/z\" }\n    alpha = { command = \"bin/a\" plugs = [\"home\"] }\n  }\n}\n")
+    assert bs_yaml_ok(doc) == "name: ordered\nversion: '1.0'\narchitectures:\n  - amd64\napps:\n  alpha:\n    command: bin/a\n    plugs:\n      - home\n  zeta:\n    command: bin/z\n"
+}
+
+test "buildsnap yaml missing name is an error" {
+    let doc = bs_expect_doc("snap {\n  version = \"1.0\"\n}\n")
+    assert bs_yaml_err(doc) == "missing name"
+    let empty = bs_expect_doc("snap {\n  name = \"\"\n  version = \"1.0\"\n}\n")
+    assert bs_yaml_err(empty) == "missing name"
+}
+
+test "buildsnap yaml missing version is an error" {
+    let doc = bs_expect_doc("snap {\n  name = \"hello\"\n}\n")
+    assert bs_yaml_err(doc) == "missing version"
+    let empty = bs_expect_doc("snap {\n  name = \"hello\"\n  version = \"\"\n}\n")
+    assert bs_yaml_err(empty) == "missing version"
+}
+
+test "buildsnap mksquashfs argv golden" {
+    let argv = mksquashfs_argv("stage-dir", "hello_1.2.3_amd64.snap")
+    assert argv.len() == 11
+    assert argv[0] == "stage-dir"
+    assert argv[1] == "hello_1.2.3_amd64.snap"
+    assert argv[2] == "-noappend"
+    assert argv[3] == "-comp"
+    assert argv[4] == "zstd"
+    assert argv[5] == "-Xcompression-level"
+    assert argv[6] == "6"
+    assert argv[7] == "-b"
+    assert argv[8] == "1M"
+    assert argv[9] == "-all-root"
+    assert argv[10] == "-no-progress"
+}
+
+test "buildsnap mksquashfs argv places stage then out" {
+    let argv = mksquashfs_argv("/tmp/stage", "/tmp/out.snap")
+    assert argv == ["/tmp/stage", "/tmp/out.snap", "-noappend", "-comp", "zstd", "-Xcompression-level", "6", "-b", "1M", "-all-root", "-no-progress"]
+}
+
+test "buildsnap yaml quotes a numeric-looking version" {
+    let doc = bs_expect_doc("snap {\n  name = \"hello\"\n  version = \"2.10\"\n  summary = \"Hello, world!\"\n  apps = {\n    hello = {\n      command = \"bin/hello\"\n    }\n  }\n}\n")
+    assert bs_yaml_ok(doc) == "name: hello\nversion: '2.10'\nsummary: Hello, world!\narchitectures:\n  - amd64\napps:\n  hello:\n    command: bin/hello\n"
+}
+
+test "buildsnap yaml quotes scalars yaml would misread" {
+    let doc = bs_expect_doc("snap {\n  name = \"quoted\"\n  version = \"2024\"\n  summary = \"Say: hello\"\n  apps = {\n    quoted = { command = \"bin/q\" plugs = [\"true\"] }\n  }\n}\n")
+    assert bs_yaml_ok(doc) == "name: quoted\nversion: '2024'\nsummary: 'Say: hello'\narchitectures:\n  - amd64\napps:\n  quoted:\n    command: bin/q\n    plugs:\n      - 'true'\n"
+}
+
+test "buildsnap error snippet picks the first non-empty output line" {
+    assert bs_snippet("\n  \nactual error\nmore detail", "fallback") == "actual error"
+    assert bs_snippet("", "  fallback line\nsecond") == "fallback line"
+    assert bs_snippet("  ", "") == "no output"
+}
+
+test "buildsnap yaml double-quotes control characters" {
+    let doc = bs_expect_doc("snap {\n  name = \"ctrl\"\n  version = \"1.0\"\n  summary = \"First\\nSecond\\tTabbed\"\n}\n")
+    assert bs_yaml_ok(doc) == "name: ctrl\nversion: '1.0'\nsummary: \"First\\nSecond\\tTabbed\"\narchitectures:\n  - amd64\n"
+}
+
+test "buildsnap yaml quotes a trailing colon and doc markers" {
+    let doc = bs_expect_doc("snap {\n  name = \"dots\"\n  version = \"---\"\n  summary = \"Wait:\"\n}\n")
+    assert bs_yaml_ok(doc) == "name: dots\nversion: '---'\nsummary: 'Wait:'\narchitectures:\n  - amd64\n"
+}
+
+test "buildsnap yaml accepts string app, string plugs, string architectures" {
+    let doc = bs_expect_doc("snap {\n  name = \"forms\"\n  version = \"1.0\"\n  architectures = \"arm64\"\n  apps = {\n    hello = \"bin/hello\"\n    bye = { command = \"bin/bye\" plugs = \"home\" }\n  }\n}\n")
+    assert bs_yaml_ok(doc) == "name: forms\nversion: '1.0'\narchitectures:\n  - arm64\napps:\n  bye:\n    command: bin/bye\n    plugs:\n      - home\n  hello:\n    command: bin/hello\n"
+}

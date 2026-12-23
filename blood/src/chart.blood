@@ -1,0 +1,591 @@
+namespace nau
+pub enum Value {
+    Str(str)
+    Num(f64)
+    Bool(bool)
+    List(Vec<Value>)
+    Table(Vec<(str, Value)>)
+}
+pub struct ChartDoc {
+    pub kind: str
+    pub fields: Value
+}
+priv struct Parser {
+    text: str
+    at: u64
+    line: u64
+    depth: u64
+}
+pub fn parse_chart(text: str) -> Result<ChartDoc, str> {
+    let p = Parser { text: text.clone(), at: 0, line: 1, depth: 0 }
+    skip_ws(mut p)
+    if at_eof(p) {
+        return .Err(err_at(p.line, "expected chart kind"))
+    }
+    let kind_line = p.line
+    if !is_ident_start(peek(p)) {
+        return .Err(unexpected_at(p))
+    }
+    let kind = parse_ident(mut p)
+    if kind != "snap" && kind != "image" && kind != "pod" {
+        return .Err("line ${kind_line}: unknown chart kind '${kind}'")
+    }
+    let fields = parse_fields(mut p)?
+    skip_ws(mut p)
+    if !at_eof(p) {
+        return .Err(unexpected_at(p))
+    }
+    .Ok(ChartDoc { kind: kind, fields: Value.Table(fields) })
+}
+pub fn table_get(v: Value, key: str) -> Option<Value> {
+    let want = normalize_key(key.clone())
+    match v {
+        .Table(pairs) => {
+            for pair in pairs {
+                if normalize_key(pair.0.clone()) == want.clone() {
+                    return .Some(pair.1.clone())
+                }
+            }
+            .None
+        }
+        _ => .None,
+    }
+}
+pub fn snap_name(doc: ChartDoc) -> str {
+    str_field(doc, "name")
+}
+pub fn snap_version(doc: ChartDoc) -> str {
+    str_field(doc, "version")
+}
+pub fn snap_source(doc: ChartDoc) -> str {
+    let got = table_get(doc.fields, "source")
+    let .Some(v) = got else { return str_field(doc, "url") }
+    let s = value_str(v.clone())
+    if s != "" {
+        return s
+    }
+    let .Table(_) = v else { return str_field(doc, "url") }
+    let nested = table_get(v, "url")
+    let .Some(nv) = nested else { return str_field(doc, "url") }
+    let ns = value_str(nv)
+    if ns != "" {
+        return ns
+    }
+    str_field(doc, "url")
+}
+pub fn chart_requires(doc: ChartDoc) -> Vec<str> {
+    for key in ["requires", "build_packages", "build-packages"] {
+        let got = table_get(doc.fields, key)
+        let .Some(v) = got else { continue }
+        let .List(_) = v else { continue }
+        return str_list(v)
+    }
+    []
+}
+pub fn chart_packages(doc: ChartDoc) -> Vec<str> {
+    let got = table_get(doc.fields, "packages")
+    let .Some(v) = got else { return [] }
+    package_names(v)
+}
+priv fn str_field(doc: ChartDoc, key: str) -> str {
+    let got = table_get(doc.fields, key)
+    let .Some(v) = got else { return "" }
+    value_str(v)
+}
+priv fn value_str(v: Value) -> str {
+    match v {
+        .Str(s) => s.clone(),
+        _ => "",
+    }
+}
+priv fn str_list(v: Value) -> Vec<str> {
+    let out: Vec<str> = []
+    let .List(items) = v else { return out }
+    for item in items {
+        if item is .Str(s) {
+            out.push(s.clone())
+        }
+    }
+    out
+}
+priv fn package_names(v: Value) -> Vec<str> {
+    let out: Vec<str> = []
+    let .List(items) = v else { return out }
+    for item in items {
+        if item is .Str(s) {
+            out.push(s.clone())
+        } else if item is .Table(_) {
+            let named = table_get(item, "name")
+            let .Some(nv) = named else { continue }
+            let name = value_str(nv)
+            if name != "" {
+                out.push(move name)
+            }
+        }
+    }
+    out
+}
+priv fn err_at(line: u64, msg: str) -> str {
+    "line ${line}: ${msg}"
+}
+priv fn bytes_to_str(b: std.bytes.Bytes) -> str {
+    b.to_str() ?? ""
+}
+priv fn byte_at(p: Parser, at: u64) -> u8 {
+    if at < p.text.len() {
+        p.text.byte(at)
+    } else {
+        0
+    }
+}
+priv fn peek(p: Parser) -> u8 {
+    byte_at(p, p.at)
+}
+priv fn at_eof(p: Parser) -> bool {
+    p.at >= p.text.len()
+}
+priv fn is_digit(b: u8) -> bool {
+    b >= '0' && b <= '9'
+}
+priv fn is_alpha(b: u8) -> bool {
+    (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z')
+}
+priv fn is_ident_start(b: u8) -> bool {
+    is_alpha(b) || b == '_'
+}
+priv fn is_ident_part(b: u8) -> bool {
+    is_ident_start(b) || is_digit(b) || b == '-'
+}
+priv fn skip_ws(mut p: Parser) {
+    while !at_eof(p) {
+        let b = peek(p)
+        if b == ' ' || b == '\t' || b == '\r' || b == 12 || b == 11 {
+            p.at += 1
+        } else if b == 239 && byte_at(p, p.at + 1) == 187 && byte_at(p, p.at + 2) == 191 {
+            p.at += 3
+        } else if b == '\n' {
+            p.at += 1
+            p.line += 1
+        } else if b == '#' {
+            while !at_eof(p) && peek(p) != '\n' {
+                p.at += 1
+            }
+        } else if b == '/' && byte_at(p, p.at + 1) == '/' {
+            while !at_eof(p) && peek(p) != '\n' {
+                p.at += 1
+            }
+        } else {
+            return
+        }
+    }
+}
+priv fn text_range(p: Parser, start: u64, end: u64) -> str {
+    let out = std.bytes.Bytes.new()
+    let i = start
+    while i < end {
+        out.push_byte(p.text.byte(i))
+        i += 1
+    }
+    bytes_to_str(out)
+}
+priv fn normalize_key(s: str) -> str {
+    let out = std.bytes.Bytes.new()
+    for i in 0..s.len() {
+        out.push_byte(if s.byte(i) == '-' { '_' } else { s.byte(i) })
+    }
+    bytes_to_str(out)
+}
+priv fn char_text(b: u8) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_byte(b)
+    bytes_to_str(out)
+}
+priv fn unexpected_at(p: Parser) -> str {
+    let msg = err_at(p.line, "unexpected character")
+    if at_eof(p) {
+        return msg
+    }
+    let b = peek(p)
+    if b >= ' ' && b <= '~' && b != '\'' {
+        msg.push(" '")
+        msg.push(char_text(b))
+        msg.push("'")
+    }
+    msg
+}
+priv fn parse_ident(mut p: Parser) -> str {
+    let start = p.at
+    while !at_eof(p) && is_ident_part(peek(p)) {
+        p.at += 1
+    }
+    text_range(p, start, p.at)
+}
+priv fn parse_string(mut p: Parser) -> Result<str, str> {
+    p.at += 1
+    loop (out: std.bytes.Bytes = std.bytes.Bytes.new()) {
+        if at_eof(p) {
+            return .Err(err_at(p.line, "unterminated string"))
+        }
+        let b = peek(p)
+        if b == '"' {
+            p.at += 1
+            break .Ok(bytes_to_str(out))
+        } else if b == '\n' {
+            return .Err(err_at(p.line, "unterminated string"))
+        } else if b == '\\' {
+            p.at += 1
+            if at_eof(p) {
+                return .Err(err_at(p.line, "unterminated string"))
+            }
+            let e = peek(p)
+            if e == '"' {
+                out.push_byte('"')
+            } else if e == '\\' {
+                out.push_byte('\\')
+            } else if e == 'n' {
+                out.push_byte('\n')
+            } else if e == 't' {
+                out.push_byte('\t')
+            } else {
+                return .Err(err_at(p.line, "invalid escape"))
+            }
+            p.at += 1
+        } else {
+            out.push_byte(b)
+            p.at += 1
+        }
+        continue(out)
+    }
+}
+priv fn parse_number(mut p: Parser) -> Result<Value, str> {
+    let start = p.at
+    if peek(p) == '-' {
+        p.at += 1
+    }
+    while !at_eof(p) && is_digit(peek(p)) {
+        p.at += 1
+    }
+    if peek(p) == '.' {
+        p.at += 1
+        while !at_eof(p) && is_digit(peek(p)) {
+            p.at += 1
+        }
+    }
+    let eb = peek(p)
+    if eb == 'e' || eb == 'E' {
+        let look = p.at + 1
+        if byte_at(p, look) == '-' || byte_at(p, look) == '+' {
+            look += 1
+        }
+        if !is_digit(byte_at(p, look)) {
+            return .Err(err_at(p.line, "invalid number"))
+        }
+        p.at = look
+        while !at_eof(p) && is_digit(peek(p)) {
+            p.at += 1
+        }
+    }
+    let token = text_range(p, start, p.at)
+    let parsed: Result<f64, str> = try {
+        .Ok(std.num.parse_f64(token)?)
+    } catch {
+        std.Malformed { .. } => .Err(err_at(p.line, "invalid number"))
+    }
+    match parsed {
+        .Ok(n) => .Ok(Value.Num(n)),
+        .Err(msg) => .Err(msg.clone()),
+    }
+}
+priv fn parse_key(mut p: Parser) -> Result<str, str> {
+    skip_ws(mut p)
+    if at_eof(p) {
+        return .Err(err_at(p.line, "expected key"))
+    }
+    let b = peek(p)
+    if b == '"' {
+        let s = parse_string(mut p)?
+        return .Ok(normalize_key(s))
+    }
+    if is_ident_start(b) {
+        return .Ok(normalize_key(parse_ident(mut p)))
+    }
+    .Err(unexpected_at(p))
+}
+priv fn parse_list(mut p: Parser) -> Result<Value, str> {
+    p.at += 1
+    loop (items: Vec<Value> = []) {
+        skip_ws(mut p)
+        if at_eof(p) {
+            return .Err(err_at(p.line, "unterminated list"))
+        }
+        if peek(p) == ']' {
+            p.at += 1
+            break .Ok(Value.List(items))
+        }
+        let v = parse_value(mut p)?
+        items.push(move v)
+        skip_ws(mut p)
+        if at_eof(p) {
+            return .Err(err_at(p.line, "unterminated list"))
+        }
+        let b = peek(p)
+        if b == ',' {
+            p.at += 1
+        } else if b == ']' {
+            p.at += 1
+            break .Ok(Value.List(items))
+        } else {
+            return .Err(err_at(p.line, "expected ',' or ']'"))
+        }
+        continue(items)
+    }
+}
+priv fn parse_fields(mut p: Parser) -> Result<Vec<(str, Value)>, str> {
+    skip_ws(mut p)
+    if at_eof(p) || peek(p) != '{' {
+        return .Err(err_at(p.line, "expected '{'"))
+    }
+    p.at += 1
+    loop (fields: Vec<(str, Value)> = []) {
+        skip_ws(mut p)
+        if at_eof(p) {
+            return .Err(err_at(p.line, "unterminated block"))
+        }
+        if peek(p) == '}' {
+            p.at += 1
+            break .Ok(fields)
+        }
+        let key = parse_key(mut p)?
+        skip_ws(mut p)
+        if at_eof(p) || peek(p) != '=' {
+            return .Err(err_at(p.line, "missing '='"))
+        }
+        p.at += 1
+        let val = parse_value(mut p)?
+        let entry = (key, val)
+        fields.push(move entry)
+        continue(fields)
+    }
+}
+priv fn parse_value(mut p: Parser) -> Result<Value, str> {
+    skip_ws(mut p)
+    if at_eof(p) {
+        return .Err(err_at(p.line, "expected value"))
+    }
+    let b = peek(p)
+    if b == '"' {
+        let s = parse_string(mut p)?
+        return .Ok(Value.Str(s))
+    }
+    if b == '[' || b == '{' {
+        if p.depth >= 200 {
+            return .Err(err_at(p.line, "nesting too deep"))
+        }
+        p.depth += 1
+    }
+    if b == '[' {
+        let out = parse_list(mut p)
+        p.depth -= 1
+        return out
+    }
+    if b == '{' {
+        let fields = parse_fields(mut p)?
+        p.depth -= 1
+        return .Ok(Value.Table(fields))
+    }
+    let next = byte_at(p, p.at + 1)
+    if is_digit(b) || (b == '.' && is_digit(next)) || (b == '-' && (is_digit(next) || (next == '.' && is_digit(byte_at(p, p.at + 2))))) {
+        return parse_number(mut p)
+    }
+    if is_ident_start(b) {
+        let id = parse_ident(mut p)
+        if id == "true" {
+            return .Ok(Value.Bool(true))
+        }
+        if id == "false" {
+            return .Ok(Value.Bool(false))
+        }
+        return .Err(err_at(p.line, "unexpected identifier '${id}'"))
+    }
+    .Err(unexpected_at(p))
+}
+priv fn expect_doc(text: str) -> ChartDoc {
+    match parse_chart(text) {
+        .Ok(d) => d,
+        .Err(_) => {
+            assert false
+            ChartDoc { kind: "", fields: Value.Table([]) }
+        }
+    }
+}
+priv fn expect_err(text: str) -> str {
+    match parse_chart(text) {
+        .Err(e) => e.clone(),
+        .Ok(_) => "",
+    }
+}
+test "chart hello snap" {
+    let doc = expect_doc("// hello chart\n# hash comment\nsnap {\nname = \"hello\" // trailing\nversion = \"1.2.3\"\nsource = \"h.tgz\"\nrequires = [\"glibc\", \"base\"]\n}\n# after\n")
+    assert doc.kind == "snap"
+    assert snap_name(doc) == "hello"
+    assert snap_version(doc) == "1.2.3"
+    assert snap_source(doc) == "h.tgz"
+    let reqs = chart_requires(doc)
+    assert reqs.len() == 2
+    assert reqs[0] == "glibc"
+    assert reqs[1] == "base"
+}
+test "chart parses nested apps table" {
+    let doc = expect_doc("snap {\nname = \"hello\"\napps = {\nhello = {\ncommand = \"bin/hello\"\nplugs = [\"home\", \"network\"]\n}\n}\n}")
+    let apps = table_get(doc.fields, "apps") ?? Value.Bool(false)
+    let hello_app = table_get(apps, "hello") ?? Value.Bool(false)
+    let command = table_get(hello_app, "command") ?? Value.Bool(false)
+    assert value_str(command) == "bin/hello"
+    let plugs = table_get(hello_app, "plugs") ?? Value.Bool(false)
+    let plug_list = str_list(plugs)
+    assert plug_list.len() == 2
+    assert plug_list[0] == "home"
+    assert plug_list[1] == "network"
+}
+test "chart pod doc" {
+    let doc = expect_doc("pod {\nname = \"dev-env\"\npackages = [\"hello\", \"mytool\"]\n}")
+    assert doc.kind == "pod"
+    assert snap_name(doc) == "dev-env"
+    let pkgs = chart_packages(doc)
+    assert pkgs.len() == 2
+    assert pkgs[0] == "hello"
+    assert pkgs[1] == "mytool"
+}
+test "chart packages accepts name tables" {
+    let doc = expect_doc("pod {\npackages = [{ name = \"hello\" }, { name = \"mytool\" }, \"extra\"]\n}")
+    let pkgs = chart_packages(doc)
+    assert pkgs.len() == 3
+    assert pkgs[0] == "hello"
+    assert pkgs[1] == "mytool"
+    assert pkgs[2] == "extra"
+}
+test "chart trailing commas" {
+    let doc = expect_doc("snap {\nname = \"hello\"\nrequires = [\"glibc\",]\narchitectures = []\n}")
+    let reqs = chart_requires(doc)
+    assert reqs.len() == 1
+    assert reqs[0] == "glibc"
+    let archs = table_get(doc.fields, "architectures") ?? Value.Bool(false)
+    assert str_list(archs).len() == 0
+}
+test "chart string escapes" {
+    let doc = expect_doc("snap {\n  name = \"hello\"\n  summary = \"a \\\"quoted\\\" \\\\ slash \\t tab \\n end\"\n}\n")
+    let summary = table_get(doc.fields, "summary") ?? Value.Bool(false)
+    assert value_str(summary) == "a \"quoted\" \\ slash \t tab \n end"
+}
+test "chart numbers and bools" {
+    let doc = expect_doc("image {\nname = \"base\"\nsize = 1024\nratio = 1.5\noffset = -3\nenabled = true\ndebug = false\n}")
+    assert doc.kind == "image"
+    assert match table_get(doc.fields, "size") { .Some(.Num(n)) => n == 1024.0, _ => false }
+    assert match table_get(doc.fields, "ratio") { .Some(.Num(n)) => n == 1.5, _ => false }
+    assert match table_get(doc.fields, "offset") { .Some(.Num(n)) => n == -3.0, _ => false }
+    assert match table_get(doc.fields, "enabled") { .Some(.Bool(b)) => b, _ => false }
+    assert match table_get(doc.fields, "debug") { .Some(.Bool(b)) => !b, _ => false }
+}
+test "chart normalizes keys" {
+    let doc = expect_doc("snap {\nname = \"hello\"\nbuild-packages = [\"gcc\", \"make\"]\n\"x-compiler\" = \"clang\"\n}")
+    assert match table_get(doc.fields, "build_packages") { .Some(.List(_)) => true, _ => false }
+    assert match table_get(doc.fields, "x_compiler") { .Some(.Str(s)) => s == "clang", _ => false }
+    let reqs = chart_requires(doc)
+    assert reqs.len() == 2
+    assert reqs[0] == "gcc"
+    assert reqs[1] == "make"
+}
+test "chart source fallback" {
+    let by_url = expect_doc("snap {\nname = \"a\"\nurl = \"a.tgz\"\n}")
+    assert snap_source(by_url) == "a.tgz"
+    let by_table = expect_doc("snap {\nname = \"b\"\nsource = {\nurl = \"b.tgz\"\n}\n}")
+    assert snap_source(by_table) == "b.tgz"
+    let none_doc = expect_doc("snap {\nname = \"c\"\n}")
+    assert snap_source(none_doc) == ""
+    assert snap_name(none_doc) == "c"
+    assert snap_version(none_doc) == ""
+}
+test "chart error lines" {
+    assert expect_err("snap {\nname = \"hello\n}") == "line 2: unterminated string"
+    assert expect_err("snap {\nname = \"hello\"") == "line 2: unterminated block"
+    assert expect_err("snap {\nrequires = [\"a\",\n\"b\"") == "line 3: unterminated list"
+    assert expect_err("// comment\n# comment\nbogus {\n}") == "line 3: unknown chart kind 'bogus'"
+    assert expect_err("snap {\nname \"hello\"\n}") == "line 2: missing '='"
+    assert expect_err("snap {\nname = @\n}") == "line 2: unexpected character '@'"
+    assert expect_err("snap {\nsummary = \"bad \\q\"\n}") == "line 2: invalid escape"
+}
+test "chart table_get hyphen keys" {
+    let doc = expect_doc("snap {\nname = \"hello\"\nbuild-packages = [\"gcc\"]\n}")
+    assert match table_get(doc.fields, "build-packages") { .Some(.List(_)) => true, _ => false }
+    assert match table_get(doc.fields, "build_packages") { .Some(.List(_)) => true, _ => false }
+    let hand = Value.Table([("build-packages", Value.List([Value.Str("gcc".clone())]))])
+    assert match table_get(hand.clone(), "build_packages") { .Some(.List(_)) => true, _ => false }
+    let manual = ChartDoc { kind: "snap", fields: Value.Table([("build-packages", Value.List([Value.Str("gcc".clone())]))]) }
+    let reqs = chart_requires(manual)
+    assert reqs.len() == 1
+    assert reqs[0] == "gcc"
+}
+test "chart exponent numbers" {
+    let doc = expect_doc("image {\nname = \"base\"\nbig = 1e3\nfrac = .5\nneg_frac = -.25\ntrail = 2.\n}")
+    assert match table_get(doc.fields, "big") { .Some(.Num(n)) => n == 1000.0, _ => false }
+    assert match table_get(doc.fields, "frac") { .Some(.Num(n)) => n == 0.5, _ => false }
+    assert match table_get(doc.fields, "neg_frac") { .Some(.Num(n)) => n == -0.25, _ => false }
+    assert match table_get(doc.fields, "trail") { .Some(.Num(n)) => n == 2.0, _ => false }
+    let signed = expect_doc("image {\na = 1e-3\nb = 1E+3\nc = -2.5e2\n}")
+    assert match table_get(signed.fields, "a") { .Some(.Num(n)) => n == 0.001, _ => false }
+    assert match table_get(signed.fields, "b") { .Some(.Num(n)) => n == 1000.0, _ => false }
+    assert match table_get(signed.fields, "c") { .Some(.Num(n)) => n == -250.0, _ => false }
+}
+test "chart empty block and CRLF" {
+    let doc = expect_doc("snap {\r\nname = \"hello\"\r\n}\r\n// trailing comment")
+    assert snap_name(doc) == "hello"
+    let empty = expect_doc("snap {}")
+    assert empty.kind == "snap"
+    assert snap_name(empty) == ""
+    assert expect_err("snap {\r\nname \"hello\"\r\n}\r\n") == "line 2: missing '='"
+}
+test "chart unicode bytes" {
+    let doc = expect_doc("snap {\nname = \"hello\"\nsummary = \"café ☕\"\n}")
+    let summary = table_get(doc.fields, "summary") ?? Value.Bool(false)
+    assert value_str(summary) == "café ☕"
+}
+test "chart nested unterminated" {
+    assert expect_err("snap {\napps = {\nhello = {}") == "line 3: unterminated block"
+    assert expect_err("snap {\nname = \\\n}") == "line 2: unexpected character '\\'"
+}
+test "chart BOM and form feed" {
+    let doc = expect_doc("\u{feff}snap\u{c}{\u{c}name = \"x\"\u{c}}")
+    assert snap_name(doc) == "x"
+    let nested = expect_doc("snap {\nm = [[1], [2,]]\n}")
+    assert match table_get(nested.fields, "m") { .Some(.List(_)) => true, _ => false }
+    let prio = expect_doc("snap {\nname = \"x\"\nrequires = []\nbuild_packages = [\"gcc\"]\n}")
+    assert chart_requires(prio).len() == 0
+}
+test "chart more error lines" {
+    assert expect_err("snap {\nname = }\n}") == "line 2: unexpected character '}'"
+    assert expect_err("snap {\nrequires = [\"a\",, \"b\"]\n}") == "line 2: unexpected character ','"
+    assert expect_err("snap {}\npod {}") == "line 2: unexpected character 'p'"
+    assert expect_err("// only\n# comments\n") == "line 3: expected chart kind"
+    assert expect_err("snap {\nname = \"x") == "line 2: unterminated string"
+}
+
+test "chart deep nesting" {
+    let out = std.bytes.Bytes.new()
+    out.push_str("snap{\nx=")
+    for i in 0..300 {
+        out.push_byte('[')
+    }
+    out.push_byte('1')
+    for i in 0..300 {
+        out.push_byte(']')
+    }
+    out.push_str("}")
+    assert expect_err(bytes_to_str(out)) == "line 2: nesting too deep"
+}
+test "chart incomplete exponents" {
+    assert expect_err("snap{\nx=1e}") == "line 2: invalid number"
+    assert expect_err("snap{\nx=1e+}") == "line 2: invalid number"
+    assert expect_err("snap{\nx=1em=5}") == "line 2: invalid number"
+    let doc = expect_doc("snap{\nx=1e3}")
+    assert match table_get(doc.fields, "x") { .Some(.Num(n)) => n == 1000.0, _ => false }
+}

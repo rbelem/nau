@@ -1,0 +1,188 @@
+namespace nau
+
+// Pod list rendering and pure store-path helpers (Blood port).
+// pod_list_render prints a "pod packages:" header followed by one
+// "name version" line per chart package, or "name !" when no snap doc
+// matches that name. Every line, including the last one and the header
+// alone for an empty pod, ends with a single trailing newline.
+
+pub fn pod_list_render(pod: ChartDoc, docs: Vec<ChartDoc>) -> str {
+    let out = "pod packages:\n"
+    for name in chart_packages(pod) {
+        let found = pod_find_version(docs, name)
+        match found {
+            .Some(version) => {
+                out.push("${name} ${version}\n")
+            }
+            .None => {
+                out.push("${name} !\n")
+            }
+        }
+    }
+    out
+}
+
+priv fn pod_find_version(docs: Vec<ChartDoc>, name: str) -> Option<str> {
+    for d in docs {
+        if snap_name(d) == name {
+            return .Some(snap_version(d))
+        }
+    }
+    .None
+}
+
+// Join two path fragments with exactly one '/': trailing slashes on
+// `a` and leading slashes on `b` are trimmed, then joined with a
+// single '/'. Empty `a` returns `b` verbatim.
+pub fn path_join(a: str, b: str) -> str {
+    if a.is_empty() {
+        return b.clone()
+    }
+    "${pod_slice(a, 0, pod_trim_end(a))}/${pod_slice(b, pod_trim_start(b), b.len())}"
+}
+
+pub fn next_generation(existing: Vec<u64>) -> u64 {
+    let max_seen: u64 = 0
+    for g in existing {
+        if g > max_seen {
+            max_seen = g
+        }
+    }
+    max_seen + 1
+}
+
+// Content-store blob path: root + '/blobs/' + first 2 chars + '/' +
+// sha, with root used verbatim. A sha shorter than 2 chars has no
+// prefix directory: root + '/blobs/' + sha.
+pub fn store_blob_path(root: str, sha_hex: str) -> str {
+    if sha_hex.len() < 2 {
+        return "${root}/blobs/${sha_hex}"
+    }
+    let prefix = pod_slice(sha_hex, 0, 2)
+    "${root}/blobs/${prefix}/${sha_hex}"
+}
+
+priv fn pod_slice(s: str, start: u64, end: u64) -> str {
+    let out = std.bytes.Bytes.new()
+    let i = start
+    while i < end {
+        out.push_byte(s.byte(i))
+        i += 1
+    }
+    out.to_str() ?? ""
+}
+
+priv fn pod_trim_end(s: str) -> u64 {
+    let end: u64 = s.len()
+    while end > 0 && s.byte(end - 1) == '/' {
+        end -= 1
+    }
+    end
+}
+
+priv fn pod_trim_start(s: str) -> u64 {
+    let start: u64 = 0
+    while start < s.len() && s.byte(start) == '/' {
+        start += 1
+    }
+    start
+}
+
+priv fn pod_expect_doc(text: str) -> ChartDoc {
+    match parse_chart(text) {
+        .Ok(d) => d,
+        .Err(_) => {
+            assert false
+            ChartDoc { kind: "", fields: Value.Table([]) }
+        }
+    }
+}
+
+test "pod list renders matched and missing packages" {
+    let pod = pod_expect_doc("pod {\n  name = \"dev-env\"\n  packages = [\"hello\", \"missing\", \"tool\"]\n}\n")
+    let docs: Vec<ChartDoc> = []
+    docs.push(pod_expect_doc("snap {\n  name = \"hello\"\n  version = \"1.2.3\"\n}\n"))
+    docs.push(pod_expect_doc("snap {\n  name = \"tool\"\n  version = \"0.9\"\n}\n"))
+    assert pod_list_render(pod, docs) == "pod packages:\nhello 1.2.3\nmissing !\ntool 0.9\n"
+}
+
+test "pod list accepts package name tables" {
+    let pod = pod_expect_doc("pod {\n  packages = [{ name = \"hello\" }, { name = \"ghost\" }]\n}\n")
+    let docs: Vec<ChartDoc> = []
+    docs.push(pod_expect_doc("snap {\n  name = \"hello\"\n  version = \"2.0\"\n}\n"))
+    assert pod_list_render(pod, docs) == "pod packages:\nhello 2.0\nghost !\n"
+}
+
+test "pod list with no packages is the header line only" {
+    let pod = pod_expect_doc("pod {\n  name = \"empty\"\n  packages = []\n}\n")
+    assert pod_list_render(pod, []) == "pod packages:\n"
+    let bare = pod_expect_doc("pod {\n  name = \"bare\"\n}\n")
+    assert pod_list_render(bare, []) == "pod packages:\n"
+}
+
+test "pod list with no docs marks every package missing" {
+    let pod = pod_expect_doc("pod {\n  packages = [\"a\", \"b\"]\n}\n")
+    assert pod_list_render(pod, []) == "pod packages:\na !\nb !\n"
+}
+
+test "pod path_join joins with a single slash" {
+    assert path_join("a", "b") == "a/b"
+    assert path_join("a/", "b") == "a/b"
+    assert path_join("a", "/b") == "a/b"
+    assert path_join("a/", "/b") == "a/b"
+    assert path_join("a///", "///b") == "a/b"
+    assert path_join("a", "b/c") == "a/b/c"
+}
+
+test "pod path_join empty fragments" {
+    assert path_join("", "b") == "b"
+    assert path_join("", "/b") == "/b"
+    assert path_join("", "") == ""
+    assert path_join("a", "") == "a/"
+    assert path_join("a/", "") == "a/"
+    assert path_join("a", "/") == "a/"
+    assert path_join("/", "etc") == "/etc"
+    assert path_join("/", "/etc") == "/etc"
+    assert path_join("/", "") == "/"
+}
+
+test "pod next_generation is max plus one" {
+    assert next_generation([]) == 1
+    assert next_generation([0]) == 1
+    assert next_generation([1]) == 2
+    assert next_generation([3, 1, 2]) == 4
+    assert next_generation([5, 5]) == 6
+    assert next_generation([10, 2]) == 11
+}
+
+test "pod store_blob_path prefixes the first two chars" {
+    assert store_blob_path("/store", "ab12cd") == "/store/blobs/ab/ab12cd"
+    assert store_blob_path("/store", "ab") == "/store/blobs/ab/ab"
+    assert store_blob_path("relative/root", "00ff") == "relative/root/blobs/00/00ff"
+    assert store_blob_path("", "ab12cd") == "/blobs/ab/ab12cd"
+    assert store_blob_path("/store/", "ab12cd") == "/store//blobs/ab/ab12cd"
+    assert store_blob_path("/", "ab12cd") == "//blobs/ab/ab12cd"
+}
+
+test "pod list matched doc without version renders its empty version" {
+    let pod = pod_expect_doc("pod {\n  packages = [\"hello\"]\n}\n")
+    let docs: Vec<ChartDoc> = []
+    docs.push(pod_expect_doc("snap {\n  name = \"hello\"\n}\n"))
+    assert pod_list_render(pod, docs) == "pod packages:\nhello \n"
+    let pod2 = pod_expect_doc("pod {\n  packages = [\"hello\"]\n}\n")
+    let docs2: Vec<ChartDoc> = []
+    docs2.push(pod_expect_doc("snap {\n  name = \"hello\"\n}\n"))
+    docs2.push(pod_expect_doc("snap {\n  name = \"hello\"\n  version = \"3.1\"\n}\n"))
+    assert pod_list_render(pod2, docs2) == "pod packages:\nhello \n"
+    let pod3 = pod_expect_doc("pod {\n  packages = [\"hello\"]\n}\n")
+    let docs3: Vec<ChartDoc> = []
+    docs3.push(pod_expect_doc("snap {\n  name = \"hello\"\n  version = \"3.1\"\n}\n"))
+    docs3.push(pod_expect_doc("snap {\n  name = \"hello\"\n  version = \"9.9\"\n}\n"))
+    assert pod_list_render(pod3, docs3) == "pod packages:\nhello 3.1\n"
+}
+
+test "pod store_blob_path short sha has no prefix directory" {
+    assert store_blob_path("/store", "a") == "/store/blobs/a"
+    assert store_blob_path("/store", "") == "/store/blobs/"
+    assert store_blob_path("/store/", "a") == "/store//blobs/a"
+}

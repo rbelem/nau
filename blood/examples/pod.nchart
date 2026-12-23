@@ -1,0 +1,4 @@
+// Example pod document (.nchart DSL; see blood/README.md).
+pod {
+  packages = ["hello", "jq"]
+}

@@ -1,0 +1,588 @@
+namespace nau
+
+// Chart evaluation: validation diagnostics, deterministic manifest JSON,
+// dependency ordering, and lock JSON. Pure logic over ChartDoc; no I/O.
+
+priv fn ev_value_str(v: Value) -> str {
+    match v {
+        .Str(s) => s.clone(),
+        _ => "",
+    }
+}
+
+priv fn ev_field_str(doc: ChartDoc, key: str) -> str {
+    let got = table_get(doc.fields, key)
+    let .Some(v) = got else { return "" }
+    ev_value_str(v)
+}
+
+priv fn ev_value_field_str(v: Value, key: str) -> str {
+    let got = table_get(v, key)
+    let .Some(inner) = got else { return "" }
+    ev_value_str(inner)
+}
+
+priv fn ev_str_list(v: Value) -> Vec<str> {
+    let out: Vec<str> = []
+    if v is .Str(s) {
+        if !s.is_empty() {
+            out.push(s.clone())
+        }
+        return out
+    }
+    let .List(items) = v else { return out }
+    for item in items {
+        if item is .Str(s) {
+            out.push(s.clone())
+        }
+    }
+    out
+}
+
+priv fn ev_valid_version(s: str) -> bool {
+    if s.is_empty() {
+        return false
+    }
+    let parts = s.split(".")
+    for part in parts {
+        if part.is_empty() {
+            return false
+        }
+        for i in 0..part.len() {
+            let b = part.byte(i)
+            if b < '0' || b > '9' {
+                return false
+            }
+        }
+    }
+    true
+}
+
+priv fn ev_hex_digit(n: u8) -> u8 {
+    if n < 10 { '0' + n } else { 'a' + (n - 10) }
+}
+
+priv fn ev_json_escape(s: str) -> str {
+    let out = std.bytes.Bytes.new()
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b == 34 {
+            out.push_str("\\\"")
+        } else if b == 92 {
+            out.push_str("\\\\")
+        } else if b == 10 {
+            out.push_str("\\n")
+        } else if b == 13 {
+            out.push_str("\\r")
+        } else if b == 9 {
+            out.push_str("\\t")
+        } else if b == 8 {
+            out.push_str("\\b")
+        } else if b == 12 {
+            out.push_str("\\f")
+        } else if b < 32 {
+            out.push_str("\\u00")
+            out.push_byte(ev_hex_digit(b >> 4))
+            out.push_byte(ev_hex_digit(b & 15))
+        } else {
+            out.push_byte(b)
+        }
+    }
+    out.to_str() ?? ""
+}
+
+priv fn ev_json_str(s: str) -> str {
+    "\"${ev_json_escape(s)}\""
+}
+
+priv fn ev_join(items: Vec<str>, sep: str) -> str {
+    let out = ""
+    let first = true
+    for item in items {
+        if !first {
+            out.push(sep)
+        }
+        first = false
+        out.push(item)
+    }
+    out
+}
+
+priv fn ev_json_str_array(items: Vec<str>) -> str {
+    let quoted: Vec<str> = []
+    for item in items {
+        quoted.push(ev_json_str(item))
+    }
+    "[${ev_join(quoted, ",")}]"
+}
+
+priv fn ev_contains(items: Vec<str>, x: str) -> bool {
+    for item in items {
+        if item == x {
+            return true
+        }
+    }
+    false
+}
+
+priv fn ev_str_cmp(a: str, b: str) -> i64 {
+    let n = if a.len() < b.len() { a.len() } else { b.len() }
+    let i: u64 = 0
+    while i < n {
+        let av = a.byte(i)
+        let bv = b.byte(i)
+        if av != bv {
+            if av < bv {
+                return -1
+            }
+            return 1
+        }
+        i += 1
+    }
+    if a.len() < b.len() {
+        return -1
+    }
+    if a.len() > b.len() {
+        return 1
+    }
+    0
+}
+
+priv fn ev_sorted_strs(v: Vec<str>) -> Vec<str> {
+    let remaining: Vec<str> = []
+    for item in v {
+        remaining.push(item.clone())
+    }
+    let out: Vec<str> = []
+    while !remaining.is_empty() {
+        let best: u64 = 0
+        let i: u64 = 1
+        while i < remaining.len() {
+            let cand = remaining[i].clone()
+            let cur = remaining[best].clone()
+            if ev_str_cmp(cand, cur) < 0 {
+                best = i
+            }
+            i += 1
+        }
+        out.push(remaining[best].clone())
+        let rest: Vec<str> = []
+        let j: u64 = 0
+        while j < remaining.len() {
+            if j != best {
+                rest.push(remaining[j].clone())
+            }
+            j += 1
+        }
+        remaining = rest
+    }
+    out
+}
+
+priv fn ev_arch(doc: ChartDoc) -> str {
+    let a = ev_field_str(doc, "arch")
+    if !a.is_empty() {
+        return a
+    }
+    let a2 = ev_field_str(doc, "architecture")
+    if !a2.is_empty() {
+        return a2
+    }
+    let got = table_get(doc.fields, "architectures")
+    let .Some(v) = got else { return "amd64" }
+    let items = ev_str_list(v)
+    if items.is_empty() {
+        return "amd64"
+    }
+    items[0].clone()
+}
+
+priv fn ev_app_entry(name: str, app: Value) -> str {
+    if app is .Str(s) {
+        return "\"${ev_json_escape(name)}\":{\"command\":${ev_json_str(s)},\"plugs\":[]}"
+    }
+    let command = ev_value_field_str(app, "command")
+    let plugs_got = table_get(app, "plugs")
+    let plugs: Vec<str> = match plugs_got {
+        .Some(pv) => ev_str_list(pv),
+        .None => [],
+    }
+    "\"${ev_json_escape(name)}\":{\"command\":${ev_json_str(command)},\"plugs\":${ev_json_str_array(plugs)}}"
+}
+
+priv fn ev_apps_json(doc: ChartDoc) -> str {
+    let got = table_get(doc.fields, "apps")
+    let .Some(apps) = got else { return "{}" }
+    let entries: Vec<str> = []
+    match apps {
+        .Table(pairs) => {
+            for pair in pairs {
+                entries.push(ev_app_entry(pair.0, pair.1))
+            }
+        }
+        .List(items) => {
+            for item in items {
+                let app_name = ev_value_field_str(item, "name")
+                entries.push(ev_app_entry(app_name, item))
+            }
+        }
+        _ => {}
+    }
+    "{${ev_join(entries, ",")}}"
+}
+
+pub fn validate_snap(doc: ChartDoc) -> Vec<str> {
+    let diags: Vec<str> = []
+    let name = snap_name(doc)
+    if name.is_empty() {
+        diags.push("missing snap name")
+    } else {
+        let checked = valid_snap_name(name)
+        if checked.is_err() {
+            let msg = checked.err() ?? ""
+            diags.push("invalid snap name '${name}': ${msg}")
+        }
+    }
+    let version = snap_version(doc)
+    if version.is_empty() {
+        diags.push("missing version")
+    } else if !ev_valid_version(version) {
+        diags.push("invalid version '${version}': expected dotted numeric version")
+    }
+    if snap_source(doc).is_empty() {
+        diags.push("missing source")
+    }
+    if ev_field_str(doc, "summary").is_empty() {
+        diags.push("warning: missing summary")
+    }
+    diags
+}
+
+pub fn manifest_json(doc: ChartDoc) -> Result<str, str> {
+    let diags = validate_snap(doc)
+    let errors: Vec<str> = []
+    for d in diags {
+        if !d.starts_with("warning: ") {
+            errors.push(d.clone())
+        }
+    }
+    if !errors.is_empty() {
+        return .Err(ev_join(errors, "\n"))
+    }
+    let reqs = ev_sorted_strs(chart_requires(doc))
+    let text = "{\"kind\":${ev_json_str(doc.kind)},\"name\":${ev_json_str(snap_name(doc))},\"version\":${ev_json_str(snap_version(doc))},\"arch\":${ev_json_str(ev_arch(doc))},\"source\":${ev_json_str(snap_source(doc))},\"requires\":${ev_json_str_array(reqs)},\"apps\":${ev_apps_json(doc)}}"
+    .Ok(text)
+}
+
+priv fn ev_doc_names(docs: Vec<ChartDoc>) -> Vec<str> {
+    let out: Vec<str> = []
+    for d in docs {
+        let n = snap_name(d)
+        if !ev_contains(out, n) {
+            out.push(move n)
+        }
+    }
+    out
+}
+
+priv fn ev_requires_of(docs: Vec<ChartDoc>, name: str) -> Vec<str> {
+    for d in docs {
+        if snap_name(d) == name {
+            return chart_requires(d)
+        }
+    }
+    []
+}
+
+priv fn ev_cycle_member(docs: Vec<ChartDoc>, universe: Vec<str>, done: Vec<str>) -> str {
+    let cur: str = ""
+    let have_cur = false
+    for name in universe {
+        if !have_cur && !ev_contains(done, name) {
+            cur = name.clone()
+            have_cur = true
+        }
+    }
+    if !have_cur {
+        return ""
+    }
+    let seen: Vec<str> = []
+    while !ev_contains(seen, cur) {
+        seen.push(cur.clone())
+        let reqs = ev_requires_of(docs, cur)
+        let next: str = ""
+        let have_next = false
+        for r in reqs {
+            if !have_next && ev_contains(universe, r) && !ev_contains(done, r) {
+                next = r.clone()
+                have_next = true
+            }
+        }
+        if !have_next {
+            return cur
+        }
+        cur = next
+    }
+    cur
+}
+
+pub fn deps_order(docs: Vec<ChartDoc>) -> Result<Vec<str>, str> {
+    let names = ev_doc_names(docs)
+    let sorted_names = ev_sorted_strs(names)
+    for nm in sorted_names {
+        let reqs = ev_requires_of(docs, nm)
+        for r in reqs {
+            if !ev_contains(names, r) {
+                return .Err("missing requirement ${r} required by ${nm}")
+            }
+        }
+    }
+    let done: Vec<str> = []
+    while done.len() < names.len() {
+        let picked: str = ""
+        let have_pick = false
+        for cand in sorted_names {
+            if !have_pick && !ev_contains(done, cand) {
+                let reqs = ev_requires_of(docs, cand)
+                let ready: bool = true
+                for r in reqs {
+                    if !ev_contains(done, r) {
+                        ready = false
+                    }
+                }
+                if ready {
+                    picked = cand.clone()
+                    have_pick = true
+                }
+            }
+        }
+        if !have_pick {
+            return .Err("dependency cycle involving ${ev_cycle_member(docs, sorted_names, done)}")
+        }
+        done.push(move picked)
+    }
+    .Ok(done)
+}
+
+priv fn ev_ok_text(r: Result<str, str>) -> str {
+    match r {
+        .Ok(v) => v.clone(),
+        .Err(_) => "",
+    }
+}
+
+priv fn ev_err_text(r: Result<str, str>) -> str {
+    match r {
+        .Ok(_) => "",
+        .Err(e) => e.clone(),
+    }
+}
+
+pub fn lock_json(docs: Vec<ChartDoc>) -> Result<str, str> {
+    let names: Vec<str> = []
+    let versions: Vec<str> = []
+    let sources: Vec<str> = []
+    let shas: Vec<str> = []
+    for d in docs {
+        let name = snap_name(d)
+        let version = snap_version(d)
+        let dup: bool = false
+        let i: u64 = 0
+        while i < names.len() {
+            if names[i] == name && versions[i] == version {
+                dup = true
+            }
+            i += 1
+        }
+        if dup {
+            return .Err("duplicate lock entry for ${name} ${version}")
+        }
+        let manifest = match manifest_json(d) {
+            .Ok(m) => m,
+            .Err(e) => return .Err(e),
+        }
+        names.push(name.clone())
+        versions.push(version.clone())
+        sources.push(snap_source(d))
+        shas.push(sha256_hex(std.bytes.of_str(manifest)))
+    }
+    let remaining: Vec<u64> = []
+    let seed: u64 = 0
+    while seed < names.len() {
+        remaining.push(seed)
+        seed += 1
+    }
+    let order: Vec<u64> = []
+    while !remaining.is_empty() {
+        let best_pos: u64 = 0
+        let pos: u64 = 1
+        while pos < remaining.len() {
+            let cand_idx = remaining[pos]
+            let best_idx = remaining[best_pos]
+            let by_name = ev_str_cmp(names[cand_idx].clone(), names[best_idx].clone())
+            let cand_wins = by_name < 0 || (by_name == 0 && ev_str_cmp(versions[cand_idx].clone(), versions[best_idx].clone()) < 0)
+            if cand_wins {
+                best_pos = pos
+            }
+            pos += 1
+        }
+        order.push(remaining[best_pos])
+        let rest: Vec<u64> = []
+        let j: u64 = 0
+        while j < remaining.len() {
+            if j != best_pos {
+                rest.push(remaining[j])
+            }
+            j += 1
+        }
+        remaining = rest
+    }
+    let parts: Vec<str> = []
+    for idx in order {
+        let nm = names[idx].clone()
+        let ver = versions[idx].clone()
+        let src = sources[idx].clone()
+        let sha = shas[idx].clone()
+        parts.push("{\"name\":${ev_json_str(nm)},\"version\":${ev_json_str(ver)},\"source\":${ev_json_str(src)},\"sha256\":${ev_json_str(sha)}}")
+    }
+    .Ok("[${ev_join(parts, ",")}]")
+}
+
+priv fn ev_parse(text: str) -> ChartDoc {
+    match parse_chart(text) {
+        .Ok(d) => d,
+        .Err(_) => {
+            assert false
+            ChartDoc { kind: "", fields: Value.Table([]) }
+        }
+    }
+}
+
+priv fn ev_hello_text() -> str {
+    "snap {\n  name = \"hello\"\n  version = \"1.2.3\"\n  summary = \"Hello there\"\n  source = \"https://example.invalid/hello.tar.gz\"\n  requires = [\"zlib\", \"base\"]\n  apps = {\n    hello = {\n      command = \"bin/hello\"\n      plugs = [\"home\", \"network\"]\n    }\n    greet = {\n      command = \"bin/greet\"\n      plugs = []\n    }\n  }\n}\n"
+}
+
+priv fn ev_test_doc(name: str, version: str, source: str, reqs: Vec<str>) -> ChartDoc {
+    let req_vals: Vec<Value> = []
+    for i in 0..reqs.len() {
+        req_vals.push(Value.Str(reqs[i].clone()))
+    }
+    ChartDoc { kind: "snap", fields: Value.Table([("name", Value.Str(name.clone())), ("version", Value.Str(version.clone())), ("source", Value.Str(source.clone())), ("summary", Value.Str("s")), ("requires", Value.List(req_vals))]) }
+}
+
+priv fn ev_ok_names(r: Result<Vec<str>, str>) -> Vec<str> {
+    match r {
+        .Ok(v) => v.clone(),
+        .Err(_) => [],
+    }
+}
+
+priv fn ev_err_names(r: Result<Vec<str>, str>) -> str {
+    match r {
+        .Ok(_) => "",
+        .Err(e) => e.clone(),
+    }
+}
+
+test "eval golden manifest for hello" {
+    let doc = ev_parse(ev_hello_text())
+    assert validate_snap(doc).len() == 0
+    assert ev_ok_text(manifest_json(doc)) == "{\"kind\":\"snap\",\"name\":\"hello\",\"version\":\"1.2.3\",\"arch\":\"amd64\",\"source\":\"https://example.invalid/hello.tar.gz\",\"requires\":[\"base\",\"zlib\"],\"apps\":{\"hello\":{\"command\":\"bin/hello\",\"plugs\":[\"home\",\"network\"]},\"greet\":{\"command\":\"bin/greet\",\"plugs\":[]}}}"
+}
+
+test "eval validation errors" {
+    let doc_a = ev_parse("snap {\n  version = \"1.x\"\n}\n")
+    assert ev_join(validate_snap(doc_a), "\n") == "missing snap name\ninvalid version '1.x': expected dotted numeric version\nmissing source\nwarning: missing summary"
+    let doc_b = ev_parse("snap {\n  name = \"Hello!\"\n  version = \"1.0\"\n  summary = \"s\"\n  source = \"src\"\n}\n")
+    assert ev_join(validate_snap(doc_b), "\n") == "invalid snap name 'Hello!': invalid character in snap name"
+    let doc_c = ev_parse("snap {\n  name = \"hello\"\n  version = \"1..2\"\n  summary = \"s\"\n  source = \"src\"\n}\n")
+    assert ev_join(validate_snap(doc_c), "\n") == "invalid version '1..2': expected dotted numeric version"
+    let doc_d = ev_parse("snap {\n  name = \"hello\"\n  version = \"1.\"\n  summary = \"s\"\n  source = \"src\"\n}\n")
+    assert ev_join(validate_snap(doc_d), "\n") == "invalid version '1.': expected dotted numeric version"
+    let doc_e = ev_parse("snap {\n  name = \"hello\"\n  version = \".1\"\n  summary = \"s\"\n  source = \"src\"\n}\n")
+    assert ev_join(validate_snap(doc_e), "\n") == "invalid version '.1': expected dotted numeric version"
+    let doc_f = ev_parse("snap {\n  name = \"hello\"\n  version = \"v1\"\n  summary = \"s\"\n  source = \"src\"\n}\n")
+    assert ev_join(validate_snap(doc_f), "\n") == "invalid version 'v1': expected dotted numeric version"
+}
+
+test "eval manifest rejects errors but allows warnings" {
+    let bare = ev_parse("snap {\n}\n")
+    assert ev_err_text(manifest_json(bare)) == "missing snap name\nmissing version\nmissing source"
+    let warn_only = ev_parse("snap {\n  name = \"hello\"\n  version = \"1.0\"\n  source = \"src\"\n}\n")
+    assert ev_err_text(manifest_json(warn_only)) == ""
+    assert ev_ok_text(manifest_json(warn_only)).starts_with("{\"kind\":\"snap\"")
+}
+
+test "eval manifest escapes json strings" {
+    let doc = ev_test_doc("hello", "1.0", "https://example.invalid/?q=\"a\"\\b", [])
+    assert ev_ok_text(manifest_json(doc)) == "{\"kind\":\"snap\",\"name\":\"hello\",\"version\":\"1.0\",\"arch\":\"amd64\",\"source\":\"https://example.invalid/?q=\\\"a\\\"\\\\b\",\"requires\":[],\"apps\":{}}"
+}
+
+test "eval manifest arch from architectures" {
+    let doc = ev_parse("snap {\n  name = \"hello\"\n  version = \"1.0\"\n  summary = \"s\"\n  source = \"src\"\n  architectures = [\"arm64\", \"amd64\"]\n}\n")
+    assert ev_ok_text(manifest_json(doc)).contains("\"arch\":\"arm64\"")
+}
+
+test "eval deps order diamond" {
+    let base = ev_test_doc("base", "1.0", "src-base", [])
+    let left = ev_test_doc("left", "1.0", "src-left", ["base"])
+    let right = ev_test_doc("right", "1.0", "src-right", ["base"])
+    let top = ev_test_doc("top", "1.0", "src-top", ["right", "left"])
+    let docs: Vec<ChartDoc> = [top, right, left, base]
+    assert ev_join(ev_ok_names(deps_order(docs)), ",") == "base,left,right,top"
+    let docs2: Vec<ChartDoc> = [ev_test_doc("zeta", "1.0", "src-zeta", []), ev_test_doc("alpha", "1.0", "src-alpha", [])]
+    assert ev_join(ev_ok_names(deps_order(docs2)), ",") == "alpha,zeta"
+}
+
+test "eval deps order includes empty name" {
+    let docs: Vec<ChartDoc> = [ev_test_doc("a", "1.0", "src-a", [""]), ev_test_doc("", "1.0", "src-empty", [])]
+    assert ev_join(ev_ok_names(deps_order(docs)), ",") == ",a"
+}
+
+test "eval deps missing requirement" {
+    let docs: Vec<ChartDoc> = [ev_test_doc("a", "1.0", "src-a", ["ghost"])]
+    assert ev_err_names(deps_order(docs)) == "missing requirement ghost required by a"
+}
+
+test "eval deps cycle" {
+    let a = ev_test_doc("a", "1.0", "src-a", ["b"])
+    let b = ev_test_doc("b", "1.0", "src-b", ["a"])
+    let docs: Vec<ChartDoc> = [b, a]
+    assert ev_err_names(deps_order(docs)) == "dependency cycle involving a"
+    let selfish: Vec<ChartDoc> = [ev_test_doc("c", "1.0", "src-c", ["c"])]
+    assert ev_err_names(deps_order(selfish)) == "dependency cycle involving c"
+}
+
+test "eval deps cycle past empty name" {
+    let docs: Vec<ChartDoc> = [ev_test_doc("", "1.0", "src-e", ["a"]), ev_test_doc("a", "1.0", "src-a", ["b"]), ev_test_doc("b", "1.0", "src-b", ["a"])]
+    assert ev_err_names(deps_order(docs)) == "dependency cycle involving a"
+}
+
+test "eval lock duplicate conflict" {
+    let docs: Vec<ChartDoc> = [ev_test_doc("hello", "1.2.3", "src-one", []), ev_test_doc("hello", "1.2.3", "src-two", [])]
+    assert ev_err_text(lock_json(docs)) == "duplicate lock entry for hello 1.2.3"
+}
+
+test "eval lock golden sorted" {
+    let docs: Vec<ChartDoc> = [ev_test_doc("zebra", "2.0", "https://example.invalid/zebra.tar.gz", []), ev_parse(ev_hello_text())]
+    assert ev_ok_text(lock_json(docs)) == "[{\"name\":\"hello\",\"version\":\"1.2.3\",\"source\":\"https://example.invalid/hello.tar.gz\",\"sha256\":\"9aa8b1efb6e42e036a41e2a2096c2adb097b9631c31aa58361f88d8dd684368c\"},{\"name\":\"zebra\",\"version\":\"2.0\",\"source\":\"https://example.invalid/zebra.tar.gz\",\"sha256\":\"44fcc7e4e1b0427c1764f259381b22f76eede566b0868a0f4fc8b81367d408f9\"}]"
+    assert ev_ok_text(lock_json([])) == "[]"
+}
+
+test "eval manifest app shorthand and single-value lists" {
+    let doc = ChartDoc { kind: "snap", fields: Value.Table([("name", Value.Str("hello")), ("version", Value.Str("1.0")), ("source", Value.Str("src")), ("summary", Value.Str("s")), ("architectures", Value.Str("arm64")), ("apps", Value.Table([("hello", Value.Str("bin/hello")), ("bye", Value.Table([("command", Value.Str("bin/bye")), ("plugs", Value.Str("home"))]))]))]) }
+    let text = ev_ok_text(manifest_json(doc))
+    assert text.contains("\"arch\":\"arm64\"")
+    assert text.contains("\"hello\":{\"command\":\"bin/hello\",\"plugs\":[]}")
+    assert text.contains("\"bye\":{\"command\":\"bin/bye\",\"plugs\":[\"home\"]}")
+}
+
+test "eval manifest escapes control chars in strings" {
+    let doc = ev_test_doc("hello", "1.0", "https://x/?a=1\nb\t2", [])
+    assert ev_ok_text(manifest_json(doc)).contains("a=1\\nb\\t2")
+}
+
+test "eval lock same name different versions sorted" {
+    let docs: Vec<ChartDoc> = [ev_test_doc("hello", "2.0", "src-two", []), ev_test_doc("hello", "1.0", "src-one", [])]
+    assert ev_ok_text(lock_json(docs)).starts_with("[{\"name\":\"hello\",\"version\":\"1.0\"")
+}
